@@ -1,12 +1,13 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import { Fetcher, Store, UpdateManager, sym } from 'rdflib'
+import { Fetcher, Store, UpdateManager, sym, type LiveStore } from 'rdflib'
 import { createAclLogic } from '../src/acl/aclLogic'
 import { createDirectoryLogic, DEFAULT_DIRECTORY_CATALOG_URL } from '../src/directory/directoryLogic'
 import { createProfileLogic } from '../src/profile/profileLogic'
 import { createTypeIndexLogic } from '../src/typeIndex/typeIndexLogic'
 import { createContainerLogic } from '../src/util/containerLogic'
 import { createUtilityLogic } from '../src/util/utilityLogic'
-import { matchesAnyLabel, mergeDirectoryEntry } from '../src/directory/directoryHelpers'
+import { ns } from '../src/util/ns'
+import { fallbackLabel, labelForNode, matchesAnyLabel, mergeDirectoryEntry } from '../src/directory/directoryHelpers'
 import type { DirectoryEntry, DirectoryLogic } from '../src/types'
 
 const alice = sym('https://alice.example.com/profile/card.ttl#me')
@@ -333,5 +334,34 @@ describe('Directory logic', () => {
       })
     ])
     expect(attempts).toBe(2)
+  })
+})
+
+describe('Directory labels', () => {
+  it('uses the same well-known predicate priority as solid-ui', () => {
+    const store = new Store()
+    store.updater = new UpdateManager(store)
+    const person = sym('https://example.com/profile/card#me')
+    store.add(person, ns.ui('label'), 'UI label')
+    store.add(person, ns.vcard('fn'), 'vCard name')
+
+    expect(labelForNode(store as LiveStore, person)).toBe('UI label')
+  })
+
+  it('recognizes the legacy organization name used by solid-ui', () => {
+    const store = new Store()
+    store.updater = new UpdateManager(store)
+    const person = sym('https://example.com/profile/card#me')
+    store.add(person, sym('http://www.w3.org/2001/04/roadmap/org#name'), 'Organization name')
+    store.add(person, ns.rdfs('label'), 'Other label')
+
+    expect(labelForNode(store as LiveStore, person)).toBe('Organization name')
+  })
+
+  it('normalizes URI fallbacks like solid-ui', () => {
+    expect(fallbackLabel('https://example.com/hasSharedDocument#this')).toBe('Shared Document')
+    expect(fallbackLabel('https://example.com/friend_name')).toBe('friend name')
+    expect(fallbackLabel('https://example.com/alice%2Fprofile%2Fcard#me')).toBe('alice')
+    expect(fallbackLabel('https://example.com/My%20Friend/')).toBe('My Friend')
   })
 })
