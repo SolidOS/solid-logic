@@ -3,6 +3,7 @@ import type { ACLContext, AccessMode, AccessSubject, Authorization, PatchPlan } 
 import { LiveStore, NamedNode, Statement } from 'rdflib'
 import type { AccessControlSubject } from './acl/accessControlSubjects'
 import type { AccessRole, ContainerAccessScope, PublicAccessRole } from './acl/aclLogic'
+import type { NotificationLogic } from './notification/notificationLogic'
 
 export type AppDetails = {
     noun: string
@@ -259,6 +260,7 @@ export interface SolidLogic {
     resource: ResourceLogic,
     profile: ProfileLogic,
     inbox: InboxLogic,
+    notification: NotificationLogic,
     typeIndex: TypeIndexLogic,
     chat: ChatLogic,
     directory: DirectoryLogic,

@@ -18,6 +18,8 @@ export type { AccessControlSubjectKind, AccessControlSubject } from './acl/acces
 export type { ACLContext, AccessMode, AccessSubject, Authorization, ContainerAccessChange, PatchPlan } from './types'
 export { ResourceUploadError } from './types'
 export type { AppDetails, SolidNamespace, AuthenticationContext, SolidLogic, ResourceLogic, ResourceContent, ResourceMetadata, ResourceUploadResult, ChatLogic, DirectoryLogic, DirectoryEntry, DirectorySearchOptions, DirectoryRelationshipLabel, DirectorySource } from './types'
+export { createNotificationLogic } from './notification/notificationLogic'
+export type { NotificationHandlers, NotificationLogic, NotificationState, NotificationSubscription } from './notification/notificationLogic'
 export { UnauthorizedError, CrossOriginForbiddenError, SameOriginForbiddenError, NotFoundError, FetchError, NotEditableError, WebOperationError } from './logic/CustomError'
 
 export {
