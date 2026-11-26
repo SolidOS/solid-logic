@@ -6,6 +6,7 @@ import type { SessionWithLegacyEvents } from '../authSession/authSession'
 import { flagAuthorizationOnSessionTransitions } from '../authSession/flagAuthorizationOnTransitions'
 import { createChatLogic } from '../chat/chatLogic'
 import { createInboxLogic } from '../inbox/inboxLogic'
+import { createNotificationLogic } from '../notification/notificationLogic'
 import { createResourceLogic } from '../resource/resourceLogic'
 import { createProfileLogic } from '../profile/profileLogic'
 import { createTypeIndexLogic } from '../typeIndex/typeIndexLogic'
@@ -50,6 +51,7 @@ export function createSolidLogic(specialFetch: { fetch: (url: any, requestInit: 
     const profile = createProfileLogic(store, authn, utilityLogic)
     const chat = createChatLogic(store, profile)
     const inbox = createInboxLogic(store, profile, utilityLogic, containerLogic, acl)
+    const notification = createNotificationLogic(store)
     const typeIndex = createTypeIndexLogic(store, authn, profile, utilityLogic)
     const directory = createDirectoryLogic(store, authn, typeIndex)
     const resource = createResourceLogic(store, acl, containerLogic, typeIndex)
@@ -88,6 +90,7 @@ export function createSolidLogic(specialFetch: { fetch: (url: any, requestInit: 
         chat,
         profile,
         typeIndex,
+        notification,
         directory,
         load,
         updatePromise,
