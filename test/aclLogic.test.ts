@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { Fetcher, Store, literal, namedNode, sym, UpdateManager } from 'rdflib'
-import { ACL, applyPlan, authorizationsFromDataset, buildACLContext, findEffectiveACL, parseTurtle, planGrant, planPublicRead, planRevoke, Public, quad, type PatchPlan, type Quad } from '@dokieli/web-access-control'
+import { blankNode, Fetcher, Store, literal, namedNode, parse, Query, sparqlUpdateParser, sym, UpdateManager, variable } from 'rdflib'
+import { ACL, applyPlan, authorizationsFromDataset, buildACLContext, findEffectiveACL, parseTurtle, planGrant, planPublicRead, planRevoke, Public, quad, toN3Patch, toSparqlUpdate, type PatchPlan, type Quad, type Term } from '@dokieli/web-access-control'
 import { ACL_LINK, analyzeContainerAccessScope, classifyAuthorizationScope, classifyContainerAccessScope, createAclLogic, filterAuthorizationsByContainerScope } from '../src/acl/aclLogic'
 
 var actualFindEffectiveACL: typeof findEffectiveACL
@@ -62,6 +62,53 @@ function accessFor(plan: PatchPlan, resource: string) {
     effectiveACLResource: plan.target,
     effectiveContainer: container
   }).authorizations
+}
+
+function applyAclPlan(dataset: Quad[], plan: PatchPlan): Quad[] {
+  const query = new Query('ACL patch bindings', 0)
+  const store = new Store()
+  const toRdflib = (term: Term) => {
+    switch (term.termType) {
+      case 'NamedNode': return namedNode(term.value)
+      case 'BlankNode': return blankNode(term.value)
+      case 'Variable': return variable(term.value)
+      case 'Literal': return literal(term.value, term.language || namedNode(term.datatype.value))
+      default: throw new Error('Unsupported ACL fixture term')
+    }
+  }
+  const add = (target: Store, statement: Quad) => {
+    const subject = toRdflib(statement.subject)
+    const predicate = toRdflib(statement.predicate)
+    if (subject.termType === 'Literal' || (predicate.termType !== 'NamedNode' && predicate.termType !== 'Variable')) {
+      throw new Error('Invalid ACL fixture triple')
+    }
+    target.add(subject, predicate, toRdflib(statement.object))
+  }
+  dataset.forEach(statement => add(store, statement))
+  plan.where?.forEach(statement => add(query.pat, statement))
+  const bindings: Array<Record<string, Term>> = plan.where?.length ? store.querySync(query) : [{}]
+  expect(bindings).toHaveLength(1)
+  const resolve = (term: Term): Term => term.termType === 'Variable' ? bindings[0]['?' + term.value] : term
+  const substitute = (statement: Quad): Quad => {
+    const subject = resolve(statement.subject)
+    const predicate = resolve(statement.predicate)
+    const object = resolve(statement.object)
+    if ((subject.termType !== 'NamedNode' && subject.termType !== 'BlankNode') ||
+        predicate.termType !== 'NamedNode' ||
+        (object.termType !== 'NamedNode' && object.termType !== 'BlankNode' && object.termType !== 'Literal')) {
+      throw new Error('Unbound or invalid patch term')
+    }
+    return quad(subject, predicate, object)
+  }
+  const deletes = plan.deletes.map(substitute)
+  const sparql = toSparqlUpdate(plan)
+  expect(sparql).not.toMatch(/\?[A-Za-z_][A-Za-z0-9_]*-/)
+  expect(() => sparqlUpdateParser(sparql, new Store(), plan.target)).not.toThrow()
+  expect(() => parse(toN3Patch(plan), new Store(), plan.target, 'text/n3')).not.toThrow()
+  return [
+    ...dataset.filter(statement => !deletes.some(deleted => deleted.equals(statement))),
+    ...plan.inserts.map(substitute)
+  ]
 }
 
 describe('createAclLogic', () => {
@@ -332,7 +379,7 @@ describe('createAclLogic', () => {
     const contentsRule = authorizationsFromDataset([...plan.inserts], {})
       .find(rule => rule.agent.includes(alice) && rule.default.includes(resource))
     expect(contentsRule).toEqual(expect.objectContaining({
-      accessTo: [],
+      accessTo: [resource],
       default: [resource],
       mode: ['Read', 'Write']
     }))
@@ -348,6 +395,189 @@ describe('createAclLogic', () => {
     const context = await sharingLogic(resource, acl).findEffectiveAcl(resource)
     expect(context.authorizations).toHaveLength(2)
     expect(context.authorizations.map(rule => classifyAuthorizationScope(resource, rule))).toEqual(['folder', 'contents'])
+  })
+
+  describe('scope-isolated direct updates', () => {
+    const alice = 'https://example.com/alice#me'
+    const bob = 'https://example.com/bob#me'
+    const other = 'https://example.com/other/'
+    const subject = { type: 'agent' as const, iri: alice }
+
+    it.each([
+      'planGrant',
+      'planGrantContainer',
+      'planGrantContainerAndContents',
+      'planGrantContainerContents'
+    ] as const)('rejects empty modes instead of splitting a shared grant through %s', async planner => {
+      const acl = `@prefix acl: <${ACL}>.
+        <#shared> a acl:Authorization; acl:accessTo <${container}>; acl:default <${container}>;
+          acl:agent <${alice}>, <${bob}>; acl:mode acl:Read, acl:Write.`
+      await expect(sharingLogic(container, acl)[planner](container, subject, []))
+        .rejects.toThrow(/at least one mode.*revoke/i)
+    })
+
+    it('replaces an existing contents-only Write grant when downgrading to combined Read', async () => {
+      const acl = `@prefix acl: <${ACL}>.
+        <#contents> a acl:Authorization; acl:default <${container}>;
+          acl:agent <${alice}>; acl:mode acl:Read, acl:Write.`
+      const logic = sharingLogic(container, acl)
+      const context = await logic.findEffectiveAcl(container)
+      const plan = await logic.planGrantContainerAndContents(container, subject, ['Read'])
+      const rules = authorizationsFromDataset(applyAclPlan(context.dataset, plan), {})
+        .filter(rule => rule.agent.includes(alice))
+      expect(rules).toEqual([
+        expect.objectContaining({ accessTo: [container], default: [container], mode: ['Read'] })
+      ])
+    })
+
+    it.each(['folder', 'combined', 'separate', 'contents'] as const)('replaces only Alice in both scopes from %s rules', async layout => {
+      const acl = `@prefix acl: <${ACL}>.
+        <#shared> a acl:Authorization;
+          ${layout !== 'contents' ? `acl:accessTo <${container}>, <${other}>;` : ''}
+          ${layout === 'combined' || layout === 'contents' ? `acl:default <${container}>, <${other}>;` : ''}
+          acl:agent <${alice}>, <${bob}>; acl:mode acl:Read, acl:Write.
+        ${layout === 'separate' ? `<#contents> a acl:Authorization; acl:default <${container}>;
+          acl:agent <${alice}>, <${bob}>; acl:mode acl:Read, acl:Write.` : ''}`
+      const logic = sharingLogic(container, acl)
+      const context = await logic.findEffectiveAcl(container)
+      const plan = await logic.planGrantContainerAndContents(container, subject, ['Read'])
+      const rules = authorizationsFromDataset(applyAclPlan(context.dataset, plan), {})
+      const modesFor = (iri: string, scope: 'accessTo' | 'default', target = container) =>
+        [...new Set(rules.filter(rule => rule.agent.includes(iri) && rule[scope].includes(target))
+          .flatMap(rule => rule.mode))].sort()
+      expect(modesFor(alice, 'accessTo')).toEqual(['Read'])
+      expect(modesFor(alice, 'default')).toEqual(['Read'])
+      expect(modesFor(bob, 'accessTo')).toEqual(layout === 'contents' ? [] : ['Read', 'Write'])
+      expect(modesFor(bob, 'default')).toEqual(layout === 'folder' ? [] : ['Read', 'Write'])
+      expect(modesFor(alice, 'accessTo', other)).toEqual(layout === 'contents' ? [] : ['Read', 'Write'])
+      expect(modesFor(alice, 'default', other)).toEqual(layout === 'combined' || layout === 'contents' ? ['Read', 'Write'] : [])
+    })
+
+    it.each([
+      ['planGrant', 'contents'],
+      ['planGrant', 'target'],
+      ['planGrant', 'both'],
+      ['planGrantContainer', 'contents'],
+      ['planGrantContainer', 'target'],
+      ['planGrantContainer', 'both']
+    ] as const)('isolates single-subject rules through %s with extra %s scope', async (planner, extra) => {
+      const accessTo = extra === 'contents' ? `<${container}>` : `<${container}>, <${other}>`
+      const defaults = extra === 'target' ? '' : `acl:default <${container}>, <${other}>;`
+      const acl = `@prefix acl: <${ACL}>.
+        <#alice> a acl:Authorization; acl:accessTo ${accessTo};
+          ${defaults} acl:agent <${alice}>; acl:mode acl:Read.`
+      const logic = sharingLogic(container, acl)
+      const context = await logic.findEffectiveAcl(container)
+      const plan = await logic[planner](container, subject, ['Read', 'Write'])
+      const rules = authorizationsFromDataset(applyAclPlan(context.dataset, plan), {})
+        .filter(rule => rule.agent.includes(alice))
+      expect(rules.filter(rule => rule.accessTo.includes(container))).toEqual([
+        expect.objectContaining({ accessTo: [container], default: [], mode: ['Read', 'Write'] })
+      ])
+      expect(rules.filter(rule => rule.default.includes(container) || rule.accessTo.includes(other))).toEqual([
+        expect.objectContaining({
+          accessTo: extra === 'contents' ? [] : [other],
+          default: extra === 'target' ? [] : [container, other],
+          mode: ['Read']
+        })
+      ])
+    })
+
+    it.each([
+      ['named', 'planGrantContainerAndContents'],
+      ['blank', 'planGrantContainerAndContents'],
+      ['named', 'planGrantContainerContents'],
+      ['blank', 'planGrantContainerContents']
+    ] as const)('keeps %s conditions when extending a folder-only rule through %s', async (kind, planner) => {
+      const condition = kind === 'named' ? '<#client>' : '_:client'
+      const acl = `@prefix acl: <${ACL}>.
+        <#alice> a acl:Authorization; acl:accessTo <${container}>;
+          acl:agent <${alice}>; acl:mode acl:Read; acl:condition ${condition}.
+        ${condition} a acl:ClientCondition; acl:client <https://client.example/>.`
+      const logic = sharingLogic(container, acl)
+      const context = await logic.findEffectiveAcl(container)
+      const plan = await logic[planner](container, subject, ['Read', 'Write'])
+      const result = applyAclPlan(context.dataset, plan)
+      const rules = authorizationsFromDataset(result, {}).filter(rule => rule.agent.includes(alice))
+      expect(rules).toHaveLength(planner === 'planGrantContainerContents' ? 2 : 1)
+      expect(rules.find(rule => rule.default.includes(container))).toMatchObject({
+        accessTo: planner === 'planGrantContainerContents' ? [] : [container],
+        default: [container], mode: ['Read', 'Write'],
+        condition: context.authorizations[0].condition
+      })
+      if (planner === 'planGrantContainerContents') {
+        expect(rules.find(rule => rule.accessTo.includes(container))).toMatchObject({
+          default: [], mode: ['Read'], condition: context.authorizations[0].condition
+        })
+      }
+      for (const statement of context.dataset.filter(statement => statement.predicate.value === ACL + 'client')) {
+        expect(result.some(candidate => candidate.equals(statement))).toBe(true)
+      }
+    })
+
+    it('updates separate scope conditions without applying either condition to the other scope', async () => {
+      const acl = `@prefix acl: <${ACL}>.
+        <#folder> a acl:Authorization; acl:accessTo <${container}>; acl:agent <${alice}>;
+          acl:mode acl:Read, acl:Write; acl:condition <#folder-client>.
+        <#contents> a acl:Authorization; acl:default <${container}>; acl:agent <${alice}>;
+          acl:mode acl:Read, acl:Write; acl:condition <#contents-client>.
+        <#folder-client> a acl:ClientCondition; acl:client <https://folder.example/>.
+        <#contents-client> a acl:ClientCondition; acl:client <https://contents.example/>.`
+      const logic = sharingLogic(container, acl)
+      const context = await logic.findEffectiveAcl(container)
+      const plan = await logic.planGrantContainerAndContents(container, subject, ['Read'])
+      const rules = authorizationsFromDataset(applyAclPlan(context.dataset, plan), {})
+      expect(rules).toHaveLength(2)
+      expect(rules.find(rule => rule.accessTo.includes(container))).toMatchObject({
+        default: [], mode: ['Read'], condition: context.authorizations[0].condition
+      })
+      expect(rules.find(rule => rule.default.includes(container))).toMatchObject({
+        accessTo: [], mode: ['Read'], condition: context.authorizations[1].condition
+      })
+    })
+
+    it.each(['distinct', 'indistinguishable', 'nested'] as const)('serializes a uniquely applicable patch with %s condition descriptions', async kind => {
+      const acl = `@prefix acl: <${ACL}>.
+        <#shared> a acl:Authorization; acl:accessTo <${container}>; acl:default <${container}>;
+          acl:agent <${alice}>, <${bob}>; acl:mode acl:Read, acl:Write;
+          acl:condition _:client, <#named-client>, _:other.
+        _:client a acl:ClientCondition; acl:client <https://client.example/>;
+          acl:description "client only"@en ${kind === 'nested' ? '; <https://example.com/detail> [ <https://example.com/value> "nested" ]' : ''}.
+        <#named-client> a acl:ClientCondition; acl:client <https://${kind === 'distinct' ? 'named' : 'client'}.example/>;
+          acl:description "client only"@en.
+        _:other a acl:IssuerCondition; acl:issuer <https://issuer.example/>.`
+      const logic = sharingLogic(container, acl)
+      const context = await logic.findEffectiveAcl(container)
+      const plan = await logic.planGrantContainerAndContents(container, subject, ['Read'])
+      if (kind === 'distinct') expect(plan.where?.length).toBeGreaterThan(0)
+      else expect(plan.where).toBeUndefined()
+      const result = applyAclPlan(context.dataset, plan)
+      const rules = authorizationsFromDataset(result, {})
+      const aliceRules = rules.filter(rule => rule.agent.includes(alice))
+      const bobRules = rules.filter(rule => rule.agent.includes(bob))
+      expect(aliceRules).toHaveLength(1)
+      expect(bobRules).toHaveLength(1)
+      expect(aliceRules[0].mode).toEqual(['Read'])
+      expect(bobRules[0].mode).toEqual(['Read', 'Write'])
+      const descriptions = (conditions: typeof aliceRules[0]['condition']) => conditions.map(condition =>
+        Object.fromEntries(Object.entries(condition.properties).filter(([predicate]) =>
+          predicate !== 'https://example.com/detail')))
+      expect(descriptions(aliceRules[0].condition)).toEqual(descriptions(context.authorizations[0].condition))
+      expect(bobRules[0].condition).toEqual(context.authorizations[0].condition)
+      if (kind !== 'distinct') {
+        expect(plan.deletes).toHaveLength(1)
+        expect(plan.deletes[0].equals(
+          quad(namedNode(context.authorizations[0].id), namedNode(ACL + 'agent'), namedNode(alice))
+        )).toBe(true)
+      }
+      if (kind === 'nested') {
+        const detail = result.find(statement =>
+          statement.predicate.value === 'https://example.com/detail' && statement.subject.termType === 'NamedNode')!
+        expect(detail.object.termType).toBe('NamedNode')
+        expect(result.some(statement => statement.subject.equals(detail.object) &&
+          statement.predicate.value === 'https://example.com/value' && statement.object.value === 'nested')).toBe(true)
+      }
+    })
   })
 
   it('adds the missing folder scope when combining access with an existing contents-only grant', async () => {
