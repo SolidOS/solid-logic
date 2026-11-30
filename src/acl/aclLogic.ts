@@ -1,5 +1,5 @@
-import { ACL, namedNode, quad, applyPlan as applyAuthorizationPlan, Authenticated, findEffectiveACL, planGrant as planAuthorizationGrant, planPublicRead as planAuthorizationPublicRead, planRevoke as planAuthorizationRevoke, Public, type AccessMode, type AccessSubject, type ACLContext, type Authorization, type PatchPlan } from '@dokieli/web-access-control'
-import { graph, NamedNode, Namespace, serialize, sym } from 'rdflib'
+import { ACL, namedNode, quad, applyPlan as applyAuthorizationPlan, Authenticated, authorizationsFromDataset, findEffectiveACL, planGrant as planAuthorizationGrant, planPublicRead as planAuthorizationPublicRead, planRevoke as planAuthorizationRevoke, Public, type AccessMode, type AccessSubject, type ACLContext, type Authorization, type PatchPlan } from '@dokieli/web-access-control'
+import { graph, NamedNode, Namespace, serialize, sym, Variable, variable } from 'rdflib'
 import type { AclLogic } from '../types'
 import { ns as namespace } from '../util/ns'
 import * as accessControlSubjects from './accessControlSubjects'
@@ -155,9 +155,18 @@ export function createAclLogic(store): AclLogic {
         return docNode.value
     }
 
+    // Keep the server ACL dataset intact, while including folder default rules
+    // in authorizations so SolidOS can display the container's effective scope.
     async function findEffectiveAcl(resourceURL: string | NamedNode): Promise<ACLContext> {
         const url = typeof resourceURL === 'string' ? resourceURL : resourceURL.value
-        return findEffectiveACL(url, { fetch: getFetch() })
+        const context = await findEffectiveACL(url, { fetch: getFetch() })
+        if (!context.inherited && new URL(context.resource).pathname.endsWith('/') && context.dataset) {
+            const ids = new Set(context.authorizations.map(authorization => `${authorization.blankNode}:${authorization.id}`))
+            const defaults = authorizationsFromDataset(context.dataset, { default: context.resource })
+                .filter(authorization => !ids.has(`${authorization.blankNode}:${authorization.id}`))
+            return { ...context, authorizations: [...context.authorizations, ...defaults] }
+        }
+        return context
     }
 
     async function findAccessGrants(resourceURL: string | NamedNode): Promise<Authorization[]> {
@@ -184,6 +193,27 @@ export function createAclLogic(store): AclLogic {
             origin: 'origin'
         } as const
         return authorization[predicateByType[subject.type]]?.includes(subject.iri) ?? false
+    }
+
+    function planContainsSubjectScope (
+        plan: PatchPlan,
+        subject: AccessSubject,
+        scope: 'accessTo' | 'default',
+        resource: string
+    ): boolean {
+        const subjectPredicate = ACL + ({
+            agent: 'agent',
+            agentClass: 'agentClass',
+            agentGroup: 'agentGroup',
+            origin: 'origin'
+        } as const)[subject.type]
+        return plan.inserts.some(statement =>
+            statement.predicate.value === ACL + scope &&
+            statement.object.value === resource &&
+            plan.inserts.some(subjectStatement =>
+                subjectStatement.subject.equals(statement.subject) &&
+                subjectStatement.predicate.value === subjectPredicate &&
+                subjectStatement.object.value === subject.iri))
     }
 
     function assertProtectedControlPreserved(context: ACLContext, plan: PatchPlan): void {
@@ -239,7 +269,9 @@ export function createAclLogic(store): AclLogic {
             assertProtectedControlPreserved(context, plan)
             return plan
         }
-        const plan = planAuthorizationGrant(context, subject, modes)
+        const plan = new URL(context.resource).pathname.endsWith('/')
+            ? planDirectFolderGrant(context, subject, modes)
+            : planAuthorizationGrant(context, subject, modes)
         assertProtectedControlPreserved(context, plan)
         return plan
     }
@@ -404,9 +436,24 @@ export function createAclLogic(store): AclLogic {
     async function planGrantContainer(containerURL: string | NamedNode, subject: AccessSubject, modes: AccessMode[]): Promise<PatchPlan> {
         const context = await findEffectiveAcl(containerURL)
         assertContainer(context)
+        if (!modes.length) throw new Error('A container grant requires at least one mode; use revoke to remove access.')
         const plan = context.inherited
             ? materializeInheritedContainer(context, subject, modes, 'folder')
-            : planAuthorizationGrant(context, subject, modes)
+            : planDirectFolderGrant(context, subject, modes)
+        assertProtectedControlPreserved(context, plan)
+        return plan
+    }
+
+    async function planRevokeContainer(containerURL: string | NamedNode, subject: AccessSubject): Promise<PatchPlan> {
+        const context = await findEffectiveAcl(containerURL)
+        assertContainer(context)
+        const matching = context.authorizations.filter(authorization =>
+            (context.inherited ? authorization.default.length > 0 : authorization.accessTo.includes(context.resource)) &&
+            subjectMatchesAuthorization(subject, authorization))
+        if (!matching.length) throw new Error(`No folder authorization found for ${subject.iri}`)
+        const plan = context.inherited
+            ? materializeInheritedContainer(context, subject, undefined, 'folder', true)
+            : splitDirectContainerAuthorizations(context, matching, subject, 'folder')
         assertProtectedControlPreserved(context, plan)
         return plan
     }
@@ -416,7 +463,16 @@ export function createAclLogic(store): AclLogic {
         assertContainer(context)
         const plan = context.inherited
             ? materializeInheritedContainer(context, subject, modes, 'folder+contents')
-            : withContainerDefaults(context, planAuthorizationGrant(context, subject, modes))
+            : withContainerDefaults(context, planDirectFolderGrant(context, subject, modes))
+        if (!context.inherited &&
+            !context.authorizations.some(authorization =>
+                authorization.default.includes(context.resource) && subjectMatchesAuthorization(subject, authorization)) &&
+            !planContainsSubjectScope(plan, subject, 'default', context.resource)) {
+            const contentsPlan = newContainerScopeGrant(context, subject, 'contents', modes)
+            const combinedPlan = { ...plan, inserts: [...plan.inserts, ...contentsPlan.inserts] }
+            assertProtectedControlPreserved(context, combinedPlan)
+            return combinedPlan
+        }
         assertProtectedControlPreserved(context, plan)
         return plan
     }
@@ -433,22 +489,48 @@ export function createAclLogic(store): AclLogic {
             subjectMatchesAuthorization(subject, authorization))
 
         if (matchingAuthorizations.length) {
-            return splitDirectContainerContentsAuthorizations(context, matchingAuthorizations, subject, modes)
+            return splitDirectContainerAuthorizations(context, matchingAuthorizations, subject, 'contents', modes)
         }
 
+        return newContainerScopeGrant(context, subject, 'contents', modes)
+    }
+
+    function newContainerScopeGrant(context: ACLContext, subject: AccessSubject, scope: 'folder' | 'contents', modes: AccessMode[]): PatchPlan {
         const subjectKey = subject.type
-        const id = createAuthorizationIdAllocator(context)(`${context.defaultACLResource}#contents-1`)
+        const id = createAuthorizationIdAllocator(context)(`${context.defaultACLResource}#${scope}-1`)
         const rule = namedNode(id)
         const subjectQuad = quad(rule, namedNode(ACL + subjectKey), namedNode(subject.iri))
         const fresh = [
             quad(rule, namedNode(rdfType), namedNode(ACL + 'Authorization')),
-            quad(rule, namedNode(ACL + 'default'), namedNode(context.resource)),
+            quad(rule, namedNode(ACL + (scope === 'folder' ? 'accessTo' : 'default')), namedNode(context.resource)),
             ...modes.map(mode => quad(rule, namedNode(ACL + 'mode'), namedNode(`http://www.w3.org/ns/auth/acl#${mode}`))),
             subjectQuad
         ]
 
         // A folder-only authorization is unrelated and must remain untouched.
         return { target: context.defaultACLResource, deletes: [], inserts: fresh }
+    }
+
+    function planDirectFolderGrant (
+        context: ACLContext,
+        subject: AccessSubject,
+        modes: AccessMode[]
+    ): PatchPlan {
+        const folderAuthorizations = context.authorizations.filter(authorization =>
+            authorization.accessTo.includes(context.resource))
+        const matching = folderAuthorizations.filter(authorization =>
+            subjectMatchesAuthorization(subject, authorization))
+        const folderContext = { ...context, authorizations: folderAuthorizations }
+
+        if (!matching.length) {
+            return planAuthorizationGrant(folderContext, subject, modes)
+        }
+
+        const hasSharedAuthorization = matching.some(authorization =>
+            subjectKeys.reduce((count, key) => count + authorization[key].length, 0) > 1)
+        return hasSharedAuthorization
+            ? splitDirectContainerAuthorizations(context, matching, subject, 'folder', modes)
+            : planAuthorizationGrant(folderContext, subject, modes)
     }
 
     async function planRevokeContainerContents(containerURL: string | NamedNode, subject: AccessSubject): Promise<PatchPlan> {
@@ -465,7 +547,7 @@ export function createAclLogic(store): AclLogic {
                 subjectMatchesAuthorization(subject, authorization))
 
             if (matchingAuthorizations.length) {
-                return splitDirectContainerContentsAuthorizations(context, matchingAuthorizations, subject)
+                return splitDirectContainerAuthorizations(context, matchingAuthorizations, subject, 'contents')
             }
 
             const deletes = context.dataset.filter(statement =>
@@ -481,7 +563,7 @@ export function createAclLogic(store): AclLogic {
         }
 
         const hasInheritedDefault = context.authorizations.some(authorization =>
-            authorization.default?.includes(context.resource) &&
+            (authorization.default?.length ?? 0) > 0 &&
             subjectMatchesAuthorization(subject, authorization))
         if (!hasInheritedDefault) {
             throw new Error(`No default authorization found for ${subject.iri}`)
@@ -490,21 +572,23 @@ export function createAclLogic(store): AclLogic {
         return plan
     }
 
-    function splitDirectContainerContentsAuthorizations (
+    function splitDirectContainerAuthorizations (
         context: ACLContext,
         authorizations: Authorization[],
         subject: AccessSubject,
+        scope: 'folder' | 'contents',
         modes?: AccessMode[]
     ): PatchPlan {
         const freshId = createAuthorizationIdAllocator(context)
         const inserts: PatchPlan['inserts'] = []
+        const where: PatchPlan['where'] = []
         const addRule = (
             rule: ReturnType<typeof namedNode>,
             ruleSubjects: Array<{ key: typeof subjectKeys[number], iri: string }>,
             ruleModes: AccessMode[],
             accessTo: string[],
             defaults: string[],
-            conditions: string[]
+            conditions: Array<ReturnType<typeof namedNode> | Variable>
         ) => {
             if (!ruleSubjects.length || (!accessTo.length && !defaults.length)) return
             inserts.push(
@@ -512,13 +596,16 @@ export function createAclLogic(store): AclLogic {
                 ...accessTo.map(target => quad(rule, namedNode(ACL + 'accessTo'), namedNode(target))),
                 ...defaults.map(target => quad(rule, namedNode(ACL + 'default'), namedNode(target))),
                 ...ruleModes.map(mode => quad(rule, namedNode(ACL + 'mode'), namedNode(`http://www.w3.org/ns/auth/acl#${mode}`))),
-                ...conditions.map(condition => quad(rule, namedNode(ACL + 'condition'), namedNode(condition))),
+                ...conditions.map(condition => quad(rule, namedNode(ACL + 'condition'), condition)),
                 ...ruleSubjects.map(({ key, iri }) => quad(rule, namedNode(ACL + key), namedNode(iri)))
             )
         }
 
         const deletes: PatchPlan['deletes'] = []
         authorizations.forEach((authorization, index) => {
+            if (authorization.blankNode) {
+                throw new Error('Cannot update a blank-node container authorization.')
+            }
             const subjects = subjectKeys.flatMap(key =>
                 authorization[key].map(iri => ({ key, iri }))
             )
@@ -529,23 +616,48 @@ export function createAclLogic(store): AclLogic {
             if (!modes && subjects.length === 1 && remainingSubjects.length === 0) {
                 deletes.push(...context.dataset.filter(statement =>
                     statement.subject.value === authorization.id &&
-                    statement.predicate.value === ACL + 'default' &&
+                    statement.predicate.value === ACL + (scope === 'folder' ? 'accessTo' : 'default') &&
                     statement.object.value === context.resource))
                 return
             }
 
-            deletes.push(...context.dataset.filter(statement => statement.subject.value === authorization.id))
-            const conditions = (authorization.condition ?? []).map(condition => condition.id)
-            addRule(namedNode(freshId(`${context.defaultACLResource}#retained-${index + 1}`)), remainingSubjects, authorization.mode, authorization.accessTo, authorization.default, conditions)
-            const retainedDefaults = authorization.default.filter(target => target !== context.resource)
-            if (authorization.accessTo.length || retainedDefaults.length) {
+            const conditionRefs = (authorization.condition ?? []).map((condition, conditionIndex) => {
+                if (!condition.blankNode) return namedNode(condition.id)
+                const ref = variable(`condition-${index + 1}-${conditionIndex + 1}`)
+                where.push(quad(
+                    namedNode(authorization.id),
+                    namedNode(ACL + 'condition'),
+                    ref
+                ))
+                return ref
+            })
+            deletes.push(...context.dataset
+                .filter(statement => statement.subject.value === authorization.id)
+                .map(statement => {
+                    if (statement.predicate.value !== ACL + 'condition' || statement.object.termType !== 'BlankNode') {
+                        return statement
+                    }
+                    const conditionIndex = (authorization.condition ?? []).findIndex(condition =>
+                        condition.blankNode && condition.id === statement.object.value)
+                    return conditionIndex >= 0
+                        ? quad(
+                            namedNode(authorization.id),
+                            statement.predicate,
+                            conditionRefs[conditionIndex]
+                        )
+                        : statement
+                }))
+            addRule(namedNode(freshId(`${context.defaultACLResource}#retained-${index + 1}`)), remainingSubjects, authorization.mode, authorization.accessTo, authorization.default, conditionRefs)
+            const retainedAccessTo = scope === 'folder' ? authorization.accessTo.filter(target => target !== context.resource) : authorization.accessTo
+            const retainedDefaults = scope === 'contents' ? authorization.default.filter(target => target !== context.resource) : authorization.default
+            if (retainedAccessTo.length || retainedDefaults.length) {
                 addRule(
                     namedNode(freshId(`${baseId}-retained`)),
                     [{ key: subject.type, iri: subject.iri }],
                     authorization.mode,
-                    authorization.accessTo,
+                    retainedAccessTo,
                     retainedDefaults,
-                    conditions
+                    conditionRefs
                 )
             }
             if (modes) {
@@ -553,9 +665,9 @@ export function createAclLogic(store): AclLogic {
                     namedNode(freshId(`${baseId}`)),
                     [{ key: subject.type, iri: subject.iri }],
                     modes,
-                    [],
-                    authorization.default.filter(target => target === context.resource),
-                    conditions
+                    scope === 'folder' ? [context.resource] : [],
+                    scope === 'contents' ? [context.resource] : [],
+                    conditionRefs
                 )
             }
         })
@@ -563,7 +675,8 @@ export function createAclLogic(store): AclLogic {
         return {
             target: context.defaultACLResource,
             deletes,
-            inserts
+            inserts,
+            ...(where.length ? { where } : {})
         }
     }
 
@@ -581,7 +694,10 @@ export function createAclLogic(store): AclLogic {
 
     async function planPublicRead(resourceURL: string | NamedNode, enabled: boolean): Promise<PatchPlan> {
         const context = await findEffectiveAcl(resourceURL)
-        return planAuthorizationPublicRead(context, enabled)
+        if (!new URL(context.resource).pathname.endsWith('/') || context.inherited || !enabled) {
+            return planAuthorizationPublicRead(context, enabled)
+        }
+        return planDirectFolderGrant(context, Public, ['Read'])
     }
 
     async function resetToDefault(resourceURL: string | NamedNode): Promise<Response> {
@@ -747,6 +863,7 @@ export function createAclLogic(store): AclLogic {
         planGrantContainer,
         planGrantContainerAndContents,
         planGrantContainerContents,
+        planRevokeContainer,
         planRevokeContainerContents,
         planRevoke,
         planPublicRead,

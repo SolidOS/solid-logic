@@ -54,6 +54,7 @@ describe('resourceLogic', () => {
       planGrantContainerAndContents: vi.fn(),
       planGrantContainerContents: vi.fn(),
       planRevoke: vi.fn(),
+      planRevokeContainer: vi.fn(),
       planRevokeContainerContents: vi.fn(),
       planPublicRead: vi.fn(),
       resetToDefault: vi.fn(),

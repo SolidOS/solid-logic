@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Fetcher, Store, literal, namedNode, sym, UpdateManager } from 'rdflib'
-import { ACL, applyPlan, buildACLContext, findEffectiveACL, parseTurtle, planGrant, planPublicRead, planRevoke, Public, quad, type PatchPlan, type Quad } from '@dokieli/web-access-control'
+import { ACL, applyPlan, authorizationsFromDataset, buildACLContext, findEffectiveACL, parseTurtle, planGrant, planPublicRead, planRevoke, Public, quad, type PatchPlan, type Quad } from '@dokieli/web-access-control'
 import { ACL_LINK, analyzeContainerAccessScope, classifyAuthorizationScope, classifyContainerAccessScope, createAclLogic, filterAuthorizationsByContainerScope } from '../src/acl/aclLogic'
 
 var actualFindEffectiveACL: typeof findEffectiveACL
@@ -213,7 +213,7 @@ describe('createAclLogic', () => {
 
   it('returns the authorizations from the effective ACL context', async () => {
     const resource = sym('https://example.com/resource.ttl')
-    const context = { authorizations: [{ id: 'a1' }] }
+    const context = { resource: resource.value, authorizations: [{ id: 'a1' }] }
 
     vi.mocked(findEffectiveACL).mockResolvedValue(context as any)
     store.fetcher._fetch.mockResolvedValue(new Response('', { status: 200 }))
@@ -245,6 +245,140 @@ describe('createAclLogic', () => {
 
     await expect(aclLogic.planGrantContainer(resource, subject as any, ['Read'])).resolves.toBe(plan)
     expect(planGrant).toHaveBeenCalledWith(expect.objectContaining({ resource: resource.value }), subject, ['Read'])
+  })
+
+  it.each(['grant', 'revoke'] as const)('preserves contents and other subjects when applying a folder-only %s', async action => {
+    const resource = 'https://example.com/folder/'
+    const alice = 'https://example.com/alice#me'
+    const bob = 'https://example.com/bob#me'
+    const dataset = await parseTurtle(`@prefix acl: <${ACL}>.
+      <#shared> a acl:Authorization; acl:accessTo <${resource}>; acl:default <${resource}>;
+        acl:agent <${alice}>, <${bob}>; acl:mode acl:Read.`, {
+      baseIRI: resource + '.acl', contentType: 'text/turtle'
+    })
+    const context = buildACLContext({
+      resource,
+      dataset,
+      defaultACLResource: resource + '.acl',
+      effectiveACLResource: resource + '.acl',
+      effectiveContainer: resource
+    })
+    vi.mocked(findEffectiveACL).mockResolvedValue(context)
+    const subject = { type: 'agent' as const, iri: alice }
+    const plan = action === 'grant'
+      ? await aclLogic.planGrantContainer(resource, subject, ['Read', 'Write'])
+      : await aclLogic.planRevokeContainer(resource, subject)
+    const remaining = dataset.filter(statement => !plan.deletes.some(deleted => deleted.equals(statement)))
+    const updated = authorizationsFromDataset([...remaining, ...plan.inserts], {})
+    const rulesFor = (iri: string) => updated.filter(rule => rule.agent.includes(iri))
+    expect(rulesFor(bob)).toEqual(expect.arrayContaining([expect.objectContaining({
+      accessTo: [resource], default: [resource], mode: ['Read']
+    })]))
+    expect(rulesFor(alice)).toEqual(expect.arrayContaining([expect.objectContaining({
+      accessTo: [], default: [resource], mode: ['Read']
+    })]))
+    const folderRules = rulesFor(alice).filter(rule => rule.accessTo.includes(resource))
+    if (action === 'grant') {
+      expect(folderRules).toEqual([expect.objectContaining({ default: [], mode: ['Read', 'Write'] })])
+    } else {
+      expect(folderRules).toEqual([])
+    }
+  })
+
+  it('creates folder access without overwriting an existing contents-only grant', async () => {
+    const resource = container
+    const alice = 'https://example.com/alice#me'
+    const acl = `@prefix acl: <${ACL}>.
+      <#contents> a acl:Authorization; acl:default <${resource}>;
+        acl:agent <${alice}>; acl:mode acl:Read.`
+    const plan = await sharingLogic(resource, acl).planGrantContainer(resource, { type: 'agent', iri: alice }, ['Read', 'Write'])
+    expect(plan.deletes).toEqual([])
+    expect(accessFor(plan, resource)).toEqual([expect.objectContaining({
+      agent: [alice], accessTo: [resource], default: [], mode: ['Read', 'Write']
+    })])
+  })
+
+  it('does not upgrade a contents-only grant when planning a folder grant', async () => {
+    const resource = container
+    const alice = 'https://example.com/alice#me'
+    const acl = `@prefix acl: <${ACL}>.
+      <#contents> a acl:Authorization; acl:default <${resource}>;
+        acl:agent <${alice}>; acl:mode acl:Read.`
+    const plan = await sharingLogic(resource, acl)
+      .planGrant(resource, { type: 'agent', iri: alice }, ['Read', 'Write'])
+    expect(plan.inserts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        predicate: expect.objectContaining({ value: ACL + 'accessTo' }),
+        object: expect.objectContaining({ value: resource })
+      })
+    ]))
+    expect(plan.inserts.some(statement =>
+      statement.predicate.value === ACL + 'default' &&
+      statement.object.value === resource &&
+      statement.subject.equals(plan.inserts.find(candidate =>
+        candidate.predicate.value === ACL + 'accessTo' &&
+        candidate.object.value === resource)?.subject)
+    )).toBe(false)
+  })
+
+  it('adds contents access when combining with an existing folder-only grant', async () => {
+    const resource = container
+    const alice = 'https://example.com/alice#me'
+    const acl = `@prefix acl: <${ACL}>.
+      <#folder> a acl:Authorization; acl:accessTo <${resource}>;
+        acl:agent <${alice}>; acl:mode acl:Read.`
+    const plan = await sharingLogic(resource, acl)
+      .planGrantContainerAndContents(resource, { type: 'agent', iri: alice }, ['Read', 'Write'])
+    const contentsRule = authorizationsFromDataset([...plan.inserts], {})
+      .find(rule => rule.agent.includes(alice) && rule.default.includes(resource))
+    expect(contentsRule).toEqual(expect.objectContaining({
+      accessTo: [],
+      default: [resource],
+      mode: ['Read', 'Write']
+    }))
+  })
+
+  it('discovers contents-only authorizations alongside folder grants', async () => {
+    const resource = container
+    const acl = `@prefix acl: <${ACL}>.
+      <#folder> a acl:Authorization; acl:accessTo <${resource}>;
+        acl:agent <https://example.com/alice#me>; acl:mode acl:Read.
+      <#contents> a acl:Authorization; acl:default <${resource}>;
+        acl:agent <https://example.com/alice#me>; acl:mode acl:Read, acl:Write.`
+    const context = await sharingLogic(resource, acl).findEffectiveAcl(resource)
+    expect(context.authorizations).toHaveLength(2)
+    expect(context.authorizations.map(rule => classifyAuthorizationScope(resource, rule))).toEqual(['folder', 'contents'])
+  })
+
+  it('adds the missing folder scope when combining access with an existing contents-only grant', async () => {
+    const resource = container
+    const alice = 'https://example.com/alice#me'
+    const acl = `@prefix acl: <${ACL}>.
+    <#contents> a acl:Authorization; acl:default <${resource}>;
+      acl:agent <${alice}>; acl:mode acl:Read.`
+    const plan = await sharingLogic(resource, acl)
+    .planGrantContainerAndContents(resource, { type: 'agent', iri: alice }, ['Read', 'Write'])
+    const aliceRules = authorizationsFromDataset([...plan.inserts], {})
+    .filter(rule => rule.agent.includes(alice))
+    expect(aliceRules).toEqual(expect.arrayContaining([
+    expect.objectContaining({
+      accessTo: [resource],
+      default: [resource],
+      mode: ['Read', 'Write']
+    })
+    ]))
+  })
+
+  it('removes inherited contents access while retaining folder access', async () => {
+    const alice = 'https://example.com/alice#me'
+    const inherited = `@prefix acl: <${ACL}>.
+      <#alice> a acl:Authorization; acl:default <${root}>;
+        acl:agent <${alice}>; acl:mode acl:Read.`
+    const plan = await sharingLogic(container, undefined, inherited)
+      .planRevokeContainerContents(container, { type: 'agent', iri: alice })
+    expect(accessFor(plan, container)).toEqual([expect.objectContaining({
+      agent: [alice], accessTo: [container], default: [], mode: ['Read']
+    })])
   })
 
   it('rejects the container-only grant API for files', async () => {
@@ -1128,6 +1262,30 @@ describe('createAclLogic', () => {
       const ruleQuads = plan.inserts.filter(q => q.subject.value === publicRule)
       expect(ruleQuads.some(q => q.predicate.value === ACL + 'accessTo' && q.object.value === container)).toBe(true)
       expect(ruleQuads.some(q => q.predicate.value === ACL + 'default' && q.object.value === container)).toBe(true)
+    })
+
+    it('preserves blank-node conditions when splitting a shared folder grant', async () => {
+      const alice = 'https://example.com/alice#me'
+      const bob = 'https://example.com/bob#me'
+      const acl = `@prefix acl: <${ACL}>.
+        <#shared> a acl:Authorization; acl:accessTo <${container}>;
+          acl:agent <${alice}>, <${bob}>; acl:mode acl:Read;
+          acl:condition [
+            a acl:ClientCondition;
+            acl:clientClass <http://xmlns.com/foaf/0.1/Agent>
+          ].`
+      const plan = await sharingLogic(container, acl)
+        .planGrantContainer(container, { type: 'agent', iri: alice }, ['Read', 'Write'])
+      const conditionDeletes = plan.deletes.filter(statement => statement.predicate.value === ACL + 'condition')
+      const conditionInserts = plan.inserts.filter(statement => statement.predicate.value === ACL + 'condition')
+      expect(plan.where).toEqual(expect.arrayContaining([
+        expect.objectContaining({ predicate: expect.objectContaining({ value: ACL + 'condition' }) })
+      ]))
+      expect(conditionDeletes.every(statement => statement.object.termType === 'Variable')).toBe(true)
+      expect(conditionInserts.length).toBeGreaterThan(0)
+      expect(conditionInserts.every(statement => statement.object.termType === 'Variable')).toBe(true)
+      expect(conditionInserts.map(statement => statement.object.value))
+        .toEqual(expect.arrayContaining(conditionDeletes.map(statement => statement.object.value)))
     })
 
     it('writes only acl:default for a direct contents-only grant', async () => {
