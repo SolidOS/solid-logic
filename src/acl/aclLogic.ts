@@ -5,7 +5,7 @@ import { ns as namespace } from '../util/ns'
 import * as accessControlSubjects from './accessControlSubjects'
 
 export const ACCESS_ROLES = ['Owner', 'Admin', 'Editor', 'No Access', 'Viewer', 'Commenter', 'Appender'] as const
-export const PUBLIC_ACCESS_ROLES = ['No Access', 'Viewer'] as const
+export const PUBLIC_ACCESS_ROLES = ['No Access', 'Viewer', 'Commenter', 'Appender', 'Editor'] as const
 
 export const WRITE_LOCKED_OWNER_ROLE = 'Owner (write locked)' as const
 export { Authenticated, Public } from '@dokieli/web-access-control'
@@ -105,10 +105,9 @@ export function createAclLogic(store): AclLogic {
         { label: 'Viewer', modes: ['Read'] },
         { label: 'No Access', modes: [] }
     ]
-    const PUBLIC_ROLE_RULES: Array<{ label: PublicAccessRole, modes: AccessMode[] }> = [
-        { label: 'Viewer', modes: ['Read'] },
-        { label: 'No Access', modes: [] }
-    ]
+    const PUBLIC_ROLE_RULES = ACCESS_ROLE_RULES.filter(
+        (rule): rule is { label: PublicAccessRole, modes: AccessMode[] } =>
+            PUBLIC_ACCESS_ROLES.some(role => role === rule.label))
 
     function roleFromModes (modes: Iterable<AccessMode>): AccessRole {
         const modeSet = new Set(modes)
