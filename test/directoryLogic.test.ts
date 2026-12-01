@@ -40,7 +40,15 @@ describe('Directory logic', () => {
       `,
       'https://alice.example.com/profile/publicTypeIndex.ttl': `
         @prefix solid: <http://www.w3.org/ns/solid/terms#>.
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>.
+        @prefix vcard: <http://www.w3.org/2006/vcard/ns#>.
+
         <> a solid:TypeIndex, solid:ListedDocument.
+
+        <#public-address-book>
+          rdf:type solid:TypeRegistration;
+          solid:forClass vcard:AddressBook;
+          solid:instance <https://alice.example.com/public-contacts/index.ttl#this>.
       `,
       'https://alice.example.com/settings/privateTypeIndex.ttl': `
         @prefix solid: <http://www.w3.org/ns/solid/terms#>.
@@ -105,6 +113,30 @@ describe('Directory logic', () => {
         <#this>
           rdf:type vcard:Group;
           vcard:fn "Team Access".
+      `,
+      'https://alice.example.com/public-contacts/index.ttl': `
+        @prefix vcard: <http://www.w3.org/2006/vcard/ns#>.
+
+        <#this>
+          a vcard:AddressBook;
+          vcard:nameEmailIndex <people.ttl>.
+      `,
+      'https://alice.example.com/public-contacts/people.ttl': `
+        @prefix vcard: <http://www.w3.org/2006/vcard/ns#>.
+
+        <Person/carol/index.ttl#this>
+          vcard:inAddressBook <https://alice.example.com/public-contacts/index.ttl#this>;
+          vcard:fn "Carol Public Contact".
+      `,
+      'https://alice.example.com/public-contacts/Person/carol/index.ttl': `
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>.
+        @prefix vcard: <http://www.w3.org/2006/vcard/ns#>.
+
+        <#this>
+          vcard:url [
+            rdf:type vcard:WebID;
+            vcard:value "https://carol.example.com/profile/card.ttl#me"
+          ].
       `,
       'https://bob.example.com/profile/card.ttl': `
         @prefix foaf: <http://xmlns.com/foaf/0.1/>.
@@ -183,6 +215,21 @@ describe('Directory logic', () => {
         kind: 'person',
         uri: 'https://bob.example.com/profile/card.ttl#me',
         label: 'Bobby Contact',
+        subjectType: 'agent',
+        relationshipLabel: 'Contact',
+        sources: ['contacts']
+      })
+    ])
+  })
+
+  it('returns contacts registered in the public type index', async () => {
+    const entries = await directoryLogic.search({ query: 'carol public', sources: ['contacts'] })
+
+    expect(entries).toEqual([
+      expect.objectContaining({
+        kind: 'person',
+        uri: 'https://carol.example.com/profile/card.ttl#me',
+        label: 'Carol Public Contact',
         subjectType: 'agent',
         relationshipLabel: 'Contact',
         sources: ['contacts']
