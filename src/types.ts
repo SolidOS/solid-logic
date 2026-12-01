@@ -95,6 +95,7 @@ export interface AclLogic {
     planGrantContainer: (containerURL: string | NamedNode, subject: AccessSubject, modes: AccessMode[]) => Promise<PatchPlan>,
     planGrantContainerAndContents: (containerURL: string | NamedNode, subject: AccessSubject, modes: AccessMode[]) => Promise<PatchPlan>,
     planGrantContainerContents: (containerURL: string | NamedNode, subject: AccessSubject, modes: AccessMode[]) => Promise<PatchPlan>,
+    planChangeContainerAccess: (containerURL: string | NamedNode, subject: AccessSubject, change: ContainerAccessChange) => Promise<PatchPlan>,
     planRevokeContainer: (containerURL: string | NamedNode, subject: AccessSubject) => Promise<PatchPlan>,
     planRevokeContainerContents: (containerURL: string | NamedNode, subject: AccessSubject) => Promise<PatchPlan>,
     planRevoke: (resourceURL: string | NamedNode, subject: AccessSubject) => Promise<PatchPlan>,
@@ -116,6 +117,13 @@ export interface AclLogic {
     Authenticated: AccessSubject
     Public: AccessSubject
     PUBLIC_ACCESS_ROLES: readonly PublicAccessRole[]
+}
+
+export type ContainerAccessChange = {
+    previousScope: ContainerAccessScope
+    scope: ContainerAccessScope
+    modes?: AccessMode[]
+    revoke?: boolean
 }
 
 export type { ACLContext, AccessMode, AccessSubject, Authorization, PatchPlan }
