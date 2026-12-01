@@ -199,7 +199,12 @@ export function createAclLogic(store): AclLogic {
             return
         }
 
-        const deletedAuthorizationIds = new Set(plan.deletes.map(statement => statement.subject.value))
+        const isDeleted = (authorization: Authorization, predicate: string, object: string): boolean =>
+            plan.deletes.some(statement =>
+                statement.subject.value === authorization.id &&
+                statement.predicate.value === predicate &&
+                statement.object.termType !== 'Variable' &&
+                statement.object.value === object)
         const insertedAuthorizations = new Map<string, { modes: string[], accessTo: string[] }>()
         for (const statement of plan.inserts) {
             const authorization = insertedAuthorizations.get(statement.subject.value) ?? { modes: [], accessTo: [] }
@@ -211,11 +216,17 @@ export function createAclLogic(store): AclLogic {
             insertedAuthorizations.set(statement.subject.value, authorization)
         }
 
-        const survivingControl = !context.inherited && context.authorizations.some(authorization =>
-            !deletedAuthorizationIds.has(authorization.id) &&
-            authorization.mode.includes('Control') &&
-            authorization.accessTo.includes(context.resource)
-        ) || [...insertedAuthorizations.values()].some(authorization =>
+        const survivingControl = !context.inherited && context.authorizations.some(authorization => {
+            const hasSubject = subjectKeys.some(key =>
+                authorization[key].some(iri => !isDeleted(authorization, ACL + key, iri)))
+            const hasControlMode = authorization.mode.some(mode =>
+                mode === 'Control' &&
+                !isDeleted(authorization, ACL + 'mode', ACL + mode))
+            const hasResourceTarget = authorization.accessTo.some(target =>
+                target === context.resource &&
+                !isDeleted(authorization, ACL + 'accessTo', target))
+            return hasSubject && hasControlMode && hasResourceTarget
+        }) || [...insertedAuthorizations.values()].some(authorization =>
             authorization.modes.includes(ACL + 'Control') &&
             authorization.accessTo.includes(context.resource)
         )
@@ -586,6 +597,15 @@ export function createAclLogic(store): AclLogic {
                 : (change.previousScope !== 'contents' && authorization.accessTo.includes(context.resource)) ||
                   (change.previousScope !== 'folder' && authorization.default.includes(context.resource))))
         if (!matching.length) throw new Error(`No ${change.previousScope} authorization found for ${subject.iri}`)
+        if (!context.inherited && !change.revoke && change.modes && change.scope === 'folder+contents') {
+            for (const authorization of context.authorizations) {
+                if (!matching.includes(authorization) &&
+                    subjectMatchesAuthorization(subject, authorization) &&
+                    (authorization.accessTo.includes(context.resource) || authorization.default.includes(context.resource))) {
+                    matching.push(authorization)
+                }
+            }
+        }
         const affectedScope = change.revoke || change.previousScope === change.scope
             ? change.previousScope
             : 'folder+contents'
@@ -593,7 +613,8 @@ export function createAclLogic(store): AclLogic {
             ? materializeInheritedContainer(context, subject, change.modes, affectedScope, change.revoke, change.scope)
             : splitDirectContainerAuthorizations(
                 context, matching, subject, affectedScope,
-                change.revoke ? undefined : change.modes, change.scope, !change.revoke)
+                change.revoke ? undefined : change.modes, change.scope, !change.revoke,
+                !change.revoke && change.previousScope !== change.scope)
         assertProtectedControlPreserved(context, plan)
         return plan
     }
@@ -657,7 +678,8 @@ export function createAclLogic(store): AclLogic {
         scope: ContainerAccessScope,
         modes?: AccessMode[],
         replacementScope = scope,
-        preserveModes = false
+        preserveModes = false,
+        explicitScopeTransition = false
     ): PatchPlan {
         const freshId = createAuthorizationIdAllocator(context)
         const inserts: PatchPlan['inserts'] = []
@@ -746,8 +768,16 @@ export function createAclLogic(store): AclLogic {
                     namedNode(freshId(`${baseId}`)),
                     [{ key: subject.type, iri: subject.iri }],
                     modes ?? authorization.mode,
-                    replacementScope === 'folder' || (replacementScope === 'folder+contents' && (!hasFolder || authorization.accessTo.includes(context.resource))) ? [context.resource] : [],
-                    replacementScope === 'contents' || (replacementScope === 'folder+contents' && (!hasContents || authorization.default.includes(context.resource))) ? [context.resource] : [],
+                    replacementScope === 'folder' ||
+                    (replacementScope === 'folder+contents' &&
+                        (explicitScopeTransition || !hasFolder || authorization.accessTo.includes(context.resource)))
+                        ? [context.resource]
+                        : [],
+                    replacementScope === 'contents' ||
+                    (replacementScope === 'folder+contents' &&
+                        (explicitScopeTransition || !hasContents || authorization.default.includes(context.resource)))
+                        ? [context.resource]
+                        : [],
                     conditionRefs
                 )
             }
@@ -770,6 +800,18 @@ export function createAclLogic(store): AclLogic {
             assertProtectedControlPreserved(context, plan)
             return plan
         }
+        if (!context.inherited && container) {
+            const matching = context.authorizations.filter(authorization =>
+                subjectMatchesAuthorization(subject, authorization) &&
+                (authorization.accessTo.includes(context.resource) || authorization.default.includes(context.resource)))
+            const hasMultipleTargets = matching.some(authorization =>
+                authorization.accessTo.length + authorization.default.length > 1)
+            if (matching.length && (conditioned || hasMultipleTargets)) {
+                const plan = splitDirectContainerAuthorizations(context, matching, subject, 'folder+contents')
+                assertProtectedControlPreserved(context, plan)
+                return plan
+            }
+        }
         if (!context.inherited && conditioned) {
             const matching = context.authorizations.filter(authorization => subjectMatchesAuthorization(subject, authorization))
             if (!matching.length) throw new Error(`No authorization found granting access to ${subject.iri}`)
@@ -784,7 +826,20 @@ export function createAclLogic(store): AclLogic {
 
     async function planPublicRead(resourceURL: string | NamedNode, enabled: boolean): Promise<PatchPlan> {
         const context = await findEffectiveAcl(resourceURL)
-        if (!new URL(context.resource).pathname.endsWith('/') || context.inherited || !enabled) {
+        const container = new URL(context.resource).pathname.endsWith('/')
+        if (!enabled && !context.inherited && container) {
+            const matching = context.authorizations.filter(authorization =>
+                subjectMatchesAuthorization(Public, authorization) &&
+                (authorization.accessTo.includes(context.resource) || authorization.default.includes(context.resource)))
+            const hasMultipleTargets = matching.some(authorization =>
+                authorization.accessTo.length + authorization.default.length > 1)
+            if (matching.length && hasMultipleTargets) {
+                const plan = splitDirectContainerAuthorizations(context, matching, Public, 'folder+contents')
+                assertProtectedControlPreserved(context, plan)
+                return plan
+            }
+        }
+        if (!container || context.inherited || !enabled) {
             return planAuthorizationPublicRead(context, enabled)
         }
         return planDirectFolderGrant(context, Public, ['Read'])
