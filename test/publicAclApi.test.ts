@@ -20,7 +20,7 @@ import {
 describe('public ACL API', () => {
   it('exports the role list and exposes mapping through the singleton', () => {
     expect(ACCESS_ROLES).toEqual(['Owner', 'Admin', 'Editor', 'No Access', 'Viewer', 'Commenter', 'Appender'])
-    expect(PUBLIC_ACCESS_ROLES).toEqual(['No Access', 'Viewer'])
+    expect(PUBLIC_ACCESS_ROLES).toEqual(['No Access', 'Viewer', 'Commenter', 'Appender', 'Editor'])
     expect(WRITE_LOCKED_OWNER_ROLE).toBe('Owner (write locked)')
     expect(Authenticated).toMatchObject({ type: 'agentClass', iri: 'http://www.w3.org/ns/auth/acl#AuthenticatedAgent' })
     expect(Public).toMatchObject({ type: 'agentClass', iri: 'http://xmlns.com/foaf/0.1/Agent' })
@@ -28,7 +28,9 @@ describe('public ACL API', () => {
       expect(solidLogicSingleton.acl.roleFromModes(solidLogicSingleton.acl.modesFromRole(role))).toBe(role)
     }
     for (const role of PUBLIC_ACCESS_ROLES) {
-      expect(solidLogicSingleton.acl.publicRoleFromModes(solidLogicSingleton.acl.modesFromPublicRole(role))).toBe(role)
+      const modes = solidLogicSingleton.acl.modesFromPublicRole(role)
+      expect(solidLogicSingleton.acl.publicRoleFromModes(modes)).toBe(role)
+      expect(modes).not.toContain('Control')
     }
   })
 
