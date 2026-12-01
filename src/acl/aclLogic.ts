@@ -730,7 +730,10 @@ export function createAclLogic(store): AclLogic {
             const conditionRefs = conditions.refs
             inserts.push(...conditions.inserts)
             where.push(...conditions.where)
-            if (conditions.ambiguous) {
+            if (conditions.ambiguous || context.dataset.some(statement =>
+                statement.subject.value === authorization.id &&
+                statement.predicate.value !== ACL + 'condition' &&
+                statement.object.termType === 'BlankNode')) {
                 deletes.push(quad(namedNode(authorization.id), namedNode(ACL + subject.type), namedNode(subject.iri)))
             } else {
                 deletes.push(...context.dataset
