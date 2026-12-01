@@ -619,6 +619,63 @@ export function createAclLogic(store): AclLogic {
         return plan
     }
 
+    async function planSwapContainerAccess (
+        containerURL: string | NamedNode,
+        subject: AccessSubject,
+        changes: [ContainerAccessChange, ContainerAccessChange]
+    ): Promise<PatchPlan> {
+        const [first, second] = changes
+        if (first.revoke || second.revoke ||
+            !first.modes || !second.modes ||
+            !((first.previousScope === 'folder' && first.scope === 'contents' &&
+                second.previousScope === 'contents' && second.scope === 'folder') ||
+              (first.previousScope === 'contents' && first.scope === 'folder' &&
+                second.previousScope === 'folder' && second.scope === 'contents'))) {
+            throw new Error('Expected two opposite folder and contents scope changes.')
+        }
+        assertGrantModes(first.modes)
+        assertGrantModes(second.modes)
+        const context = await findContainerContext(containerURL)
+        if (isProtectedResource(context.resource)) {
+            throw new Error('Changing access to the contents of a protected storage resource is not allowed.')
+        }
+        if (context.inherited) {
+            throw new Error('Cannot swap inherited folder and contents access in one operation.')
+        }
+
+        const matching = changes.map(change => context.authorizations.filter(authorization =>
+            subjectMatchesAuthorization(subject, authorization) &&
+            (change.previousScope === 'folder'
+                ? authorization.accessTo.includes(context.resource)
+                : authorization.default.includes(context.resource))))
+        if (matching.some(authorizations => !authorizations.length)) {
+            throw new Error(`Both folder and contents authorizations are required to swap access for ${subject.iri}.`)
+        }
+        const freshId = createAuthorizationIdAllocator(context)
+        let conditionOffset = 0
+        const shared = matching[0].filter(authorization => matching[1].includes(authorization))
+        const groups = [
+            { authorizations: matching[0].filter(authorization => !shared.includes(authorization)), change: first },
+            { authorizations: matching[1].filter(authorization => !shared.includes(authorization)), change: second },
+            { authorizations: shared, change: first, additional: { scope: second.scope, modes: second.modes } }
+        ]
+        const plans = groups.filter(group => group.authorizations.length).map(group => {
+            const plan = splitDirectContainerAuthorizations(
+                context, group.authorizations, subject, 'folder+contents',
+                group.change.modes, group.change.scope, true, true, freshId, conditionOffset, group.additional)
+            conditionOffset += group.authorizations.length
+            return plan
+        })
+        const plan: PatchPlan = {
+            target: context.defaultACLResource,
+            deletes: plans.flatMap(item => item.deletes),
+            inserts: plans.flatMap(item => item.inserts),
+            where: plans.flatMap(item => item.where ?? [])
+        }
+        assertProtectedControlPreserved(context, plan)
+        return plan
+    }
+
     function prepareConditionReferences (
         context: ACLContext,
         authorization: Authorization,
@@ -679,9 +736,11 @@ export function createAclLogic(store): AclLogic {
         modes?: AccessMode[],
         replacementScope = scope,
         preserveModes = false,
-        explicitScopeTransition = false
+        explicitScopeTransition = false,
+        freshId = createAuthorizationIdAllocator(context),
+        conditionOffset = 0,
+        additionalReplacement?: { scope: ContainerAccessScope, modes: AccessMode[] }
     ): PatchPlan {
-        const freshId = createAuthorizationIdAllocator(context)
         const inserts: PatchPlan['inserts'] = []
         const where: PatchPlan['where'] = []
         const hasFolder = authorizations.some(authorization => authorization.accessTo.includes(context.resource))
@@ -726,7 +785,7 @@ export function createAclLogic(store): AclLogic {
                 return
             }
 
-            const conditions = prepareConditionReferences(context, authorization, index, freshId)
+            const conditions = prepareConditionReferences(context, authorization, index + conditionOffset, freshId)
             const conditionRefs = conditions.refs
             inserts.push(...conditions.inserts)
             where.push(...conditions.where)
@@ -781,6 +840,16 @@ export function createAclLogic(store): AclLogic {
                         (explicitScopeTransition || !hasContents || authorization.default.includes(context.resource)))
                         ? [context.resource]
                         : [],
+                    conditionRefs
+                )
+            }
+            if (additionalReplacement) {
+                addRule(
+                    namedNode(freshId(`${baseId}-additional`)),
+                    [{ key: subject.type, iri: subject.iri }],
+                    additionalReplacement.modes,
+                    additionalReplacement.scope !== 'contents' ? [context.resource] : [],
+                    additionalReplacement.scope !== 'folder' ? [context.resource] : [],
                     conditionRefs
                 )
             }
@@ -1012,6 +1081,7 @@ export function createAclLogic(store): AclLogic {
         planGrantContainerAndContents,
         planGrantContainerContents,
         planChangeContainerAccess,
+        planSwapContainerAccess,
         planRevokeContainer,
         planRevokeContainerContents,
         planRevoke,

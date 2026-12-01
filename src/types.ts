@@ -96,6 +96,7 @@ export interface AclLogic {
     planGrantContainerAndContents: (containerURL: string | NamedNode, subject: AccessSubject, modes: AccessMode[]) => Promise<PatchPlan>,
     planGrantContainerContents: (containerURL: string | NamedNode, subject: AccessSubject, modes: AccessMode[]) => Promise<PatchPlan>,
     planChangeContainerAccess: (containerURL: string | NamedNode, subject: AccessSubject, change: ContainerAccessChange) => Promise<PatchPlan>,
+    planSwapContainerAccess: (containerURL: string | NamedNode, subject: AccessSubject, changes: [ContainerAccessChange, ContainerAccessChange]) => Promise<PatchPlan>,
     planRevokeContainer: (containerURL: string | NamedNode, subject: AccessSubject) => Promise<PatchPlan>,
     planRevokeContainerContents: (containerURL: string | NamedNode, subject: AccessSubject) => Promise<PatchPlan>,
     planRevoke: (resourceURL: string | NamedNode, subject: AccessSubject) => Promise<PatchPlan>,
