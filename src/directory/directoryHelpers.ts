@@ -135,6 +135,7 @@ export function isHttpUri (value: string | null | undefined): boolean {
 
 export function fallbackLabel (uri: string): string {
   let value = uri.split('/').map(decodeUri).join('/')
+  value = removeSuffix(value, '/profile/card.ttl#me')
   value = removeSuffix(value, '/profile/card#me')
   value = removeSuffix(value, '#this')
   value = removeSuffix(value, '#me')
