@@ -403,6 +403,62 @@ describe('createAclLogic', () => {
     const other = 'https://example.com/other/'
     const subject = { type: 'agent' as const, iri: alice }
 
+    it('swaps independent scopes in one patch while preserving each rule and its conditions', async () => {
+      const source = `@prefix acl: <${ACL}>.
+        <#folder> a acl:Authorization; acl:accessTo <${container}>;
+          acl:agent <${alice}>, <${bob}>; acl:mode acl:Read;
+          acl:condition [ acl:description "folder condition" ].
+        <#contents> a acl:Authorization; acl:default <${container}>;
+          acl:agent <${alice}>; acl:mode acl:Read, acl:Write;
+          acl:condition [ acl:description "contents condition" ].`
+      const logic = sharingLogic(container, source)
+      const context = await logic.findEffectiveAcl(container)
+      const plan = await logic.planSwapContainerAccess(container, subject, [
+        { previousScope: 'folder', scope: 'contents', modes: ['Read'] },
+        { previousScope: 'contents', scope: 'folder', modes: ['Read', 'Write'] }
+      ])
+      const rules = authorizationsFromDataset(applyAclPlan(context.dataset, plan), {})
+      const selected = rules.filter(rule => rule.agent.includes(alice))
+      expect(selected).toHaveLength(2)
+      expect(selected.find(rule => rule.default.includes(container))).toMatchObject({
+        accessTo: [], mode: ['Read'],
+        condition: [expect.objectContaining({ properties: expect.objectContaining({ [ACL + 'description']: ['folder condition'] }) })]
+      })
+      expect(selected.find(rule => rule.accessTo.includes(container))).toMatchObject({
+        default: [], mode: ['Read', 'Write'],
+        condition: [expect.objectContaining({ properties: expect.objectContaining({ [ACL + 'description']: ['contents condition'] }) })]
+      })
+      expect(rules.find(rule => rule.agent.includes(bob))).toMatchObject({
+        accessTo: [container], default: [], mode: ['Read']
+      })
+    })
+
+    it('swaps overlapping scopes without duplicating other subjects or losing their conditions', async () => {
+      const source = `@prefix acl: <${ACL}>.
+        <#both> a acl:Authorization; acl:accessTo <${container}>; acl:default <${container}>;
+          acl:agent <${alice}>, <${bob}>; acl:mode acl:Read; acl:condition <#condition>.
+        <#condition> acl:description "shared".`
+      const logic = sharingLogic(container, source)
+      const context = await logic.findEffectiveAcl(container)
+      const plan = await logic.planSwapContainerAccess(container, subject, [
+        { previousScope: 'folder', scope: 'contents', modes: ['Read'] },
+        { previousScope: 'contents', scope: 'folder', modes: ['Read', 'Write'] }
+      ])
+      const rules = authorizationsFromDataset(applyAclPlan(context.dataset, plan), {})
+      const selected = rules.filter(rule => rule.agent.includes(alice))
+      expect(selected).toHaveLength(2)
+      expect(selected.find(rule => rule.default.includes(container))).toMatchObject({
+        accessTo: [], mode: ['Read']
+      })
+      expect(selected.find(rule => rule.accessTo.includes(container))).toMatchObject({
+        default: [], mode: ['Read', 'Write']
+      })
+      expect(selected.every(rule => rule.condition[0]?.properties[ACL + 'description']?.[0] === 'shared')).toBe(true)
+      const otherRules = rules.filter(rule => rule.agent.includes(bob))
+      expect(otherRules).toHaveLength(1)
+      expect(otherRules[0]).toMatchObject({ accessTo: [container], default: [container], mode: ['Read'] })
+    })
+
     it.each([
       ['folder', 'contents'], ['folder', 'folder+contents'],
       ['contents', 'folder'], ['contents', 'folder+contents'],

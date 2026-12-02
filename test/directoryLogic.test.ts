@@ -1,12 +1,13 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import { Fetcher, Store, UpdateManager, sym } from 'rdflib'
+import { Fetcher, Store, UpdateManager, sym, type LiveStore } from 'rdflib'
 import { createAclLogic } from '../src/acl/aclLogic'
 import { createDirectoryLogic, DEFAULT_DIRECTORY_CATALOG_URL } from '../src/directory/directoryLogic'
 import { createProfileLogic } from '../src/profile/profileLogic'
 import { createTypeIndexLogic } from '../src/typeIndex/typeIndexLogic'
 import { createContainerLogic } from '../src/util/containerLogic'
 import { createUtilityLogic } from '../src/util/utilityLogic'
-import { matchesAnyLabel, mergeDirectoryEntry } from '../src/directory/directoryHelpers'
+import { ns } from '../src/util/ns'
+import { fallbackLabel, labelForNode, matchesAnyLabel, mergeDirectoryEntry } from '../src/directory/directoryHelpers'
 import type { DirectoryEntry, DirectoryLogic } from '../src/types'
 
 const alice = sym('https://alice.example.com/profile/card.ttl#me')
@@ -39,7 +40,15 @@ describe('Directory logic', () => {
       `,
       'https://alice.example.com/profile/publicTypeIndex.ttl': `
         @prefix solid: <http://www.w3.org/ns/solid/terms#>.
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>.
+        @prefix vcard: <http://www.w3.org/2006/vcard/ns#>.
+
         <> a solid:TypeIndex, solid:ListedDocument.
+
+        <#public-address-book>
+          rdf:type solid:TypeRegistration;
+          solid:forClass vcard:AddressBook;
+          solid:instance <https://alice.example.com/public-contacts/index.ttl#this>.
       `,
       'https://alice.example.com/settings/privateTypeIndex.ttl': `
         @prefix solid: <http://www.w3.org/ns/solid/terms#>.
@@ -104,6 +113,30 @@ describe('Directory logic', () => {
         <#this>
           rdf:type vcard:Group;
           vcard:fn "Team Access".
+      `,
+      'https://alice.example.com/public-contacts/index.ttl': `
+        @prefix vcard: <http://www.w3.org/2006/vcard/ns#>.
+
+        <#this>
+          a vcard:AddressBook;
+          vcard:nameEmailIndex <people.ttl>.
+      `,
+      'https://alice.example.com/public-contacts/people.ttl': `
+        @prefix vcard: <http://www.w3.org/2006/vcard/ns#>.
+
+        <Person/carol/index.ttl#this>
+          vcard:inAddressBook <https://alice.example.com/public-contacts/index.ttl#this>;
+          vcard:fn "Carol Public Contact".
+      `,
+      'https://alice.example.com/public-contacts/Person/carol/index.ttl': `
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>.
+        @prefix vcard: <http://www.w3.org/2006/vcard/ns#>.
+
+        <#this>
+          vcard:url [
+            rdf:type vcard:WebID;
+            vcard:value "https://carol.example.com/profile/card.ttl#me"
+          ].
       `,
       'https://bob.example.com/profile/card.ttl': `
         @prefix foaf: <http://xmlns.com/foaf/0.1/>.
@@ -182,6 +215,21 @@ describe('Directory logic', () => {
         kind: 'person',
         uri: 'https://bob.example.com/profile/card.ttl#me',
         label: 'Bobby Contact',
+        subjectType: 'agent',
+        relationshipLabel: 'Contact',
+        sources: ['contacts']
+      })
+    ])
+  })
+
+  it('returns contacts registered in the public type index', async () => {
+    const entries = await directoryLogic.search({ query: 'carol public', sources: ['contacts'] })
+
+    expect(entries).toEqual([
+      expect.objectContaining({
+        kind: 'person',
+        uri: 'https://carol.example.com/profile/card.ttl#me',
+        label: 'Carol Public Contact',
         subjectType: 'agent',
         relationshipLabel: 'Contact',
         sources: ['contacts']
@@ -333,5 +381,34 @@ describe('Directory logic', () => {
       })
     ])
     expect(attempts).toBe(2)
+  })
+})
+
+describe('Directory labels', () => {
+  it('uses the same well-known predicate priority as solid-ui', () => {
+    const store = new Store()
+    store.updater = new UpdateManager(store)
+    const person = sym('https://example.com/profile/card#me')
+    store.add(person, ns.ui('label'), 'UI label')
+    store.add(person, ns.vcard('fn'), 'vCard name')
+
+    expect(labelForNode(store as LiveStore, person)).toBe('UI label')
+  })
+
+  it('recognizes the legacy organization name used by solid-ui', () => {
+    const store = new Store()
+    store.updater = new UpdateManager(store)
+    const person = sym('https://example.com/profile/card#me')
+    store.add(person, sym('http://www.w3.org/2001/04/roadmap/org#name'), 'Organization name')
+    store.add(person, ns.rdfs('label'), 'Other label')
+
+    expect(labelForNode(store as LiveStore, person)).toBe('Organization name')
+  })
+
+  it('normalizes URI fallbacks like solid-ui', () => {
+    expect(fallbackLabel('https://example.com/hasSharedDocument#this')).toBe('Shared Document')
+    expect(fallbackLabel('https://example.com/friend_name')).toBe('friend name')
+    expect(fallbackLabel('https://example.com/alice%2Fprofile%2Fcard#me')).toBe('alice')
+    expect(fallbackLabel('https://example.com/My%20Friend/')).toBe('My Friend')
   })
 })

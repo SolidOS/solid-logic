@@ -1,8 +1,25 @@
-import type { LiveStore, NamedNode } from 'rdflib'
+import { sym, type LiveStore, type NamedNode } from 'rdflib'
 import type { DirectoryEntry, DirectoryRelationshipLabel, DirectorySource } from '../types'
 import { ns } from '../util/ns'
 
 const DIRECTORY_SOURCE_PRIORITY: DirectorySource[] = ['contacts', 'groups', 'friends', 'catalog']
+const LABEL_PREDICATES = [
+  ns.ui('label'),
+  ns.link('message'),
+  ns.vcard('fn'),
+  ns.foaf('name'),
+  ns.dct('title'),
+  ns.dc('title'),
+  ns.rss('title'),
+  ns.contact('fullName'),
+  sym('http://www.w3.org/2001/04/roadmap/org#name'),
+  ns.cal('summary'),
+  ns.foaf('nick'),
+  ns.as('name'),
+  ns.schema('name'),
+  ns.rdfs('label'),
+  ns.skos('prefLabel')
+]
 
 export function tokenizeQuery (query: string): string[] {
   return query
@@ -117,24 +134,61 @@ export function isHttpUri (value: string | null | undefined): boolean {
 }
 
 export function fallbackLabel (uri: string): string {
-  const withoutFragment = uri.split('#')[0]
-  const fragment = uri.includes('#') ? uri.slice(uri.indexOf('#') + 1) : ''
-  const base = fragment && fragment !== 'this' && fragment !== 'me'
-    ? fragment
-    : withoutFragment.slice(withoutFragment.lastIndexOf('/') + 1)
-  return decodeURIComponent(base || uri).replace(/[_-]+/g, ' ')
+  let value = uri.split('/').map(decodeUri).join('/')
+  value = removeSuffix(value, '/profile/card.ttl#me')
+  value = removeSuffix(value, '/profile/card#me')
+  value = removeSuffix(value, '#this')
+  value = removeSuffix(value, '#me')
+
+  const hash = value.indexOf('#')
+  if (hash >= 0) return cleanLabel(value.slice(hash + 1))
+
+  const slash = value.lastIndexOf('/', value.length - 2)
+  if (slash >= 0) return cleanLabel(value.slice(slash + 1))
+
+  return decodeUri(value)
 }
 
-export function storedLabelForNode (store: LiveStore, node: NamedNode): string | null {
-  return store.anyValue(node, ns.vcard('fn')) ||
-    store.anyValue(node, ns.foaf('name')) ||
-    store.anyValue(node, ns.schema('name')) ||
-    store.anyValue(node, ns.rdfs('label')) ||
-    null
-}
-
+// Based on solid-ui's label(); this should eventually become the shared solid-logic implementation.
 export function labelForNode (store: LiveStore, node: NamedNode): string {
-  return storedLabelForNode(store, node) || fallbackLabel(node.value)
+  for (const predicate of LABEL_PREDICATES) {
+    const label = store.anyValue(node, predicate)
+    if (label) return label
+  }
+  return fallbackLabel(node.value)
+}
+
+function removeSuffix (value: string, suffix: string): string {
+  return value.endsWith(suffix) ? value.slice(0, -suffix.length) : value
+}
+
+function decodeUri (value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+function cleanLabel (value: string): string {
+  if (value.endsWith('/')) value = value.slice(0, -1)
+  let result = ''
+  for (let index = 0; index < value.length; index += 1) {
+    const character = value[index]
+    if (character === '_' || character === '-') {
+      result += ' '
+      continue
+    }
+    result += character
+    if (
+      index + 1 < value.length &&
+      character.toUpperCase() !== character &&
+      value[index + 1].toLowerCase() !== value[index + 1]
+    ) {
+      result += ' '
+    }
+  }
+  return result.startsWith('has ') ? result.slice(4) : result
 }
 
 export async function loadDocumentSilently (store: LiveStore, node: NamedNode): Promise<boolean> {

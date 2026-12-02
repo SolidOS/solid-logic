@@ -73,7 +73,7 @@ export function createTypeIndexLogic(store, authn, profileLogic, utilityLogic): 
             }
             let privateTypeIndex: NamedNode | null = null
             try {
-                const existingPrivateTypeIndex = store.any(user, ns.solid('privateTypeIndex'), undefined, profile)
+                const existingPrivateTypeIndex = store.any(user, ns.solid('privateTypeIndex'), undefined, preferencesFile)
                 if (existingPrivateTypeIndex) {
                     privateTypeIndex = existingPrivateTypeIndex
                 } else if (createMissingLinks && suggestedPrivateTypeIndex) {
