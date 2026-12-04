@@ -599,7 +599,8 @@ export function createAclLogic(store): AclLogic {
                 : (change.previousScope !== 'contents' && authorization.accessTo.includes(context.resource)) ||
                   (change.previousScope !== 'folder' && authorization.default.includes(context.resource))))
         if (!matching.length) throw new Error(`No ${change.previousScope} authorization found for ${subject.iri}`)
-        if (!context.inherited && !change.revoke && change.modes && change.scope === 'folder+contents') {
+        if (!context.inherited && !change.revoke && (change.modes || change.authorizationIds?.length) &&
+            change.scope === 'folder+contents') {
             for (const authorization of context.authorizations) {
                 if (!matching.includes(authorization) &&
                     (!change.authorizationIds?.length || change.authorizationIds.includes(authorization.id)) &&
@@ -612,10 +613,17 @@ export function createAclLogic(store): AclLogic {
         const affectedScope = change.revoke || change.previousScope === change.scope
             ? change.previousScope
             : 'folder+contents'
+        const [first, second] = matching
+        // Distinct condition nodes must not be assumed interchangeable.
         const selectedSplitScopes = !context.inherited && !change.revoke &&
-            (change.authorizationIds?.length ?? 0) > 1 &&
-            matching.some(authorization => authorization.accessTo.includes(context.resource)) &&
-            matching.some(authorization => authorization.default.includes(context.resource))
+            (change.authorizationIds?.length ?? 0) > 1 && matching.length === 2 &&
+            new Set(matching.map(authorization => classifyAuthorizationScope(context.resource, authorization))).size === 2 &&
+            matching.every(authorization => classifyAuthorizationScope(context.resource, authorization) !== 'folder+contents') &&
+            (change.modes || (first.mode.length === second.mode.length &&
+                first.mode.every(mode => second.mode.includes(mode)))) &&
+            first.condition.length === second.condition.length &&
+            first.condition.every(condition => second.condition.some(other =>
+                condition.id === other.id && condition.blankNode === other.blankNode))
         if (selectedSplitScopes && change.previousScope === 'folder+contents' && change.scope !== 'folder+contents') {
             const retained = matching.filter(authorization => change.scope === 'folder'
                 ? authorization.accessTo.includes(context.resource)
@@ -815,13 +823,14 @@ export function createAclLogic(store): AclLogic {
                     !(scope !== 'contents' && target === context.resource))
                 const remainingDefaults = authorization.default.filter(target =>
                     !(scope !== 'folder' && target === context.resource))
+                const hasRemainingTargets = remainingAccessTo.length || remainingDefaults.length
                 deletes.push(...context.dataset.filter(statement =>
                     statement.subject.value === authorization.id &&
-                    (remainingAccessTo.length || remainingDefaults.length
+                    (hasRemainingTargets
                         ? ((scope !== 'contents' && statement.predicate.value === ACL + 'accessTo') ||
                            (scope !== 'folder' && statement.predicate.value === ACL + 'default')) &&
                           statement.object.value === context.resource
-                        : true)))
+                        : statement.object.termType !== 'BlankNode')))
                 return
             }
 
