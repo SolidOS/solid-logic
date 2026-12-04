@@ -7,10 +7,9 @@ import * as accessControlSubjects from './accessControlSubjects'
 export const ACCESS_ROLES = ['Owner', 'Admin', 'Editor', 'No Access', 'Viewer', 'Commenter', 'Appender'] as const
 export const PUBLIC_ACCESS_ROLES = ['No Access', 'Viewer', 'Commenter', 'Appender', 'Editor'] as const
 
-export const WRITE_LOCKED_OWNER_ROLE = 'Owner (write locked)' as const
 export { Authenticated, Public } from '@dokieli/web-access-control'
 
-export type AccessRole = typeof ACCESS_ROLES[number] | typeof WRITE_LOCKED_OWNER_ROLE
+export type AccessRole = typeof ACCESS_ROLES[number]
 export type PublicAccessRole = typeof PUBLIC_ACCESS_ROLES[number]
 export type ContainerAccessScope = 'folder+contents' | 'folder' | 'contents'
 export interface ContainerAccessScopeResult {

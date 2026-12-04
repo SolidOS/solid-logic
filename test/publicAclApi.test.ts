@@ -4,7 +4,6 @@ import {
   Authenticated,
   PUBLIC_ACCESS_ROLES,
   Public,
-  WRITE_LOCKED_OWNER_ROLE,
   solidLogicSingleton,
   type ACLContext,
   type AccessControlSubjectKind,
@@ -21,7 +20,6 @@ describe('public ACL API', () => {
   it('exports the role list and exposes mapping through the singleton', () => {
     expect(ACCESS_ROLES).toEqual(['Owner', 'Admin', 'Editor', 'No Access', 'Viewer', 'Commenter', 'Appender'])
     expect(PUBLIC_ACCESS_ROLES).toEqual(['No Access', 'Viewer', 'Commenter', 'Appender', 'Editor'])
-    expect(WRITE_LOCKED_OWNER_ROLE).toBe('Owner (write locked)')
     expect(Authenticated).toMatchObject({ type: 'agentClass', iri: 'http://www.w3.org/ns/auth/acl#AuthenticatedAgent' })
     expect(Public).toMatchObject({ type: 'agentClass', iri: 'http://xmlns.com/foaf/0.1/Agent' })
     for (const role of ACCESS_ROLES) {
