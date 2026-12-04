@@ -125,6 +125,7 @@ export type ContainerAccessChange = {
     scope: ContainerAccessScope
     modes?: AccessMode[]
     revoke?: boolean
+    authorizationIds?: string[]
 }
 
 export type { ACLContext, AccessMode, AccessSubject, Authorization, PatchPlan }

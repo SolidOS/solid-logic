@@ -591,6 +591,7 @@ export function createAclLogic(store): AclLogic {
         }
         const matching = context.authorizations.filter(authorization =>
             subjectMatchesAuthorization(subject, authorization) &&
+            (!change.authorizationIds?.length || change.authorizationIds.includes(authorization.id)) &&
             (context.inherited
                 ? authorization.default.length > 0
                 : (change.previousScope !== 'contents' && authorization.accessTo.includes(context.resource)) ||
