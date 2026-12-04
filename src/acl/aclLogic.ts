@@ -347,7 +347,8 @@ export function createAclLogic(store): AclLogic {
             modes: AccessMode[] | undefined,
             scope: ContainerAccessScope,
             revoke = false,
-            replacementScope = scope
+            replacementScope = scope,
+            authorizationIds?: string[]
         ): PatchPlan {
             const inserts: PatchPlan['inserts'] = []
             const subjectKey = subject.type
@@ -406,7 +407,8 @@ export function createAclLogic(store): AclLogic {
                     accessTo: inheritedDefault || authorization.accessTo.includes(context.resource),
                     default: inheritedDefault && new URL(context.resource).pathname.endsWith('/')
                 }
-                const selected = authorization[subjectKey]?.includes(subject.iri) ?? false
+                const selected = (authorization[subjectKey]?.includes(subject.iri) ?? false) &&
+                    (!authorizationIds?.length || authorizationIds.includes(authorization.id))
                 if (!selected) {
                     addRule(authorization, baseId, targets)
                     return
@@ -600,6 +602,7 @@ export function createAclLogic(store): AclLogic {
         if (!context.inherited && !change.revoke && change.modes && change.scope === 'folder+contents') {
             for (const authorization of context.authorizations) {
                 if (!matching.includes(authorization) &&
+                    (!change.authorizationIds?.length || change.authorizationIds.includes(authorization.id)) &&
                     subjectMatchesAuthorization(subject, authorization) &&
                     (authorization.accessTo.includes(context.resource) || authorization.default.includes(context.resource))) {
                     matching.push(authorization)
@@ -609,12 +612,42 @@ export function createAclLogic(store): AclLogic {
         const affectedScope = change.revoke || change.previousScope === change.scope
             ? change.previousScope
             : 'folder+contents'
+        const selectedSplitScopes = !context.inherited && !change.revoke &&
+            (change.authorizationIds?.length ?? 0) > 1 &&
+            matching.some(authorization => authorization.accessTo.includes(context.resource)) &&
+            matching.some(authorization => authorization.default.includes(context.resource))
+        if (selectedSplitScopes && change.previousScope === 'folder+contents' && change.scope !== 'folder+contents') {
+            const retained = matching.filter(authorization => change.scope === 'folder'
+                ? authorization.accessTo.includes(context.resource)
+                : authorization.default.includes(context.resource))
+            const removed = matching.filter(authorization => !retained.includes(authorization))
+            if (retained.length && removed.length) {
+                const freshId = createAuthorizationIdAllocator(context)
+                const update = splitDirectContainerAuthorizations(
+                    context, retained, subject, affectedScope, change.modes, change.scope, true, true, freshId
+                )
+                const revoke = splitDirectContainerAuthorizations(
+                    context, removed, subject, affectedScope, undefined, change.scope, false, false, freshId, retained.length
+                )
+                const plan: PatchPlan = {
+                    target: context.defaultACLResource,
+                    deletes: [...update.deletes, ...revoke.deletes],
+                    inserts: [...update.inserts, ...revoke.inserts],
+                    where: [...(update.where ?? []), ...(revoke.where ?? [])]
+                }
+                assertProtectedControlPreserved(context, plan)
+                return plan
+            }
+        }
         const plan = context.inherited
-            ? materializeInheritedContainer(context, subject, change.modes, affectedScope, change.revoke, change.scope)
+            ? materializeInheritedContainer(
+                context, subject, change.modes, affectedScope, change.revoke, change.scope, change.authorizationIds
+            )
             : splitDirectContainerAuthorizations(
                 context, matching, subject, affectedScope,
                 change.revoke ? undefined : change.modes, change.scope, !change.revoke,
-                !change.revoke && change.previousScope !== change.scope)
+                !change.revoke && change.previousScope !== change.scope &&
+                    !(selectedSplitScopes && change.scope === 'folder+contents'))
         assertProtectedControlPreserved(context, plan)
         return plan
     }
@@ -645,6 +678,7 @@ export function createAclLogic(store): AclLogic {
 
         const matching = changes.map(change => context.authorizations.filter(authorization =>
             subjectMatchesAuthorization(subject, authorization) &&
+            (!change.authorizationIds?.length || change.authorizationIds.includes(authorization.id)) &&
             (change.previousScope === 'folder'
                 ? authorization.accessTo.includes(context.resource)
                 : authorization.default.includes(context.resource))))
@@ -777,11 +811,17 @@ export function createAclLogic(store): AclLogic {
             const baseId = `${context.defaultACLResource}#split-${index + 1}`
 
             if (!modes && !preserveModes && subjects.length === 1 && remainingSubjects.length === 0) {
+                const remainingAccessTo = authorization.accessTo.filter(target =>
+                    !(scope !== 'contents' && target === context.resource))
+                const remainingDefaults = authorization.default.filter(target =>
+                    !(scope !== 'folder' && target === context.resource))
                 deletes.push(...context.dataset.filter(statement =>
                     statement.subject.value === authorization.id &&
-                    ((scope !== 'contents' && statement.predicate.value === ACL + 'accessTo') ||
-                     (scope !== 'folder' && statement.predicate.value === ACL + 'default')) &&
-                    statement.object.value === context.resource))
+                    (remainingAccessTo.length || remainingDefaults.length
+                        ? ((scope !== 'contents' && statement.predicate.value === ACL + 'accessTo') ||
+                           (scope !== 'folder' && statement.predicate.value === ACL + 'default')) &&
+                          statement.object.value === context.resource
+                        : true)))
                 return
             }
 
