@@ -201,6 +201,7 @@ export interface ResourceLogic {
     getContainerMemberCount: (resource: NamedNode) => number,
     getContainerIndexThing: (container: NamedNode) => NamedNode,
     containerHasIndexDocument: (container: NamedNode) => boolean,
+    isProtectedResource: (resource: string | NamedNode) => Promise<boolean>,
     isStorageRoot: (resource: NamedNode) => boolean,
     isHiddenFile: (resource: NamedNode) => boolean,
     isMediaType: (resource: NamedNode, mediaType: string) => boolean,
