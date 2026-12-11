@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { sym } from 'rdflib'
+import { Fetcher, graph, sym } from 'rdflib'
 import { createResourceLogic } from '../../src/resource/resourceLogic'
 
 function buildResourceLogic(overrides: {
@@ -28,7 +28,8 @@ function buildResourceLogic(overrides: {
     }),
     any: vi.fn().mockReturnValue(undefined),
     holds: vi.fn().mockReturnValue(false),
-    each: vi.fn().mockReturnValue([]),
+    each: vi.fn().mockReturnValue([sym('https://example.com/')]),
+    statementsMatching: vi.fn().mockReturnValue([]),
     findTypeURIs: vi.fn().mockReturnValue({}),
     removeMatches: vi.fn(),
     removeDocument: vi.fn(),
@@ -62,13 +63,100 @@ function buildResourceLogic(overrides: {
   return { resourceLogic, store, typeIndexLogic }
 }
 
-describe('createResourceLogic', () => {
-  it('recognizes protected pod resources', () => {
-    const { resourceLogic } = buildResourceLogic()
-    expect(resourceLogic.isProtectedResource('https://example.com/settings/privateTypeIndex.ttl')).toBe(true)
-    expect(resourceLogic.isProtectedResource(sym('https://example.com/settings/privateTypeIndex.ttl'))).toBe(true)
-    expect(resourceLogic.isProtectedResource('https://example.com/folder/privateTypeIndex.ttl')).toBe(false)
+describe('storage root discovery', () => {
+  function createLogic() {
+    const store = graph()
+    const fetcher = new Fetcher(store)
+    vi.spyOn(fetcher, 'load').mockResolvedValue(undefined as never)
+    const resourceLogic = createResourceLogic(store, {} as any, {
+      isContainer: (node: { uri: string }) => node.uri.endsWith('/')
+    }, {} as any)
+    return { store, fetcher, resourceLogic }
+  }
+
+  it('uses the subject of a storage type statement and protects its settings and profile', async () => {
+    const { store, resourceLogic } = createLogic()
+    const root = sym('https://example.com/alice/')
+    store.add(root, sym('http://www.w3.org/1999/02/22-rdf-syntax-ns#type'), sym('http://www.w3.org/ns/pim/space#Storage'))
+
+    for (const path of [
+      '', 'settings/', 'profile/', 'settings/prefs.ttl', 'settings/privateTypeIndex.ttl',
+      'settings/publicTypeIndex.ttl', 'settings/serverSide.ttl', 'profile/card',
+      'profile/card.ttl', 'profile/publicTypeIndex.ttl'
+    ]) {
+      await expect(resourceLogic.isProtectedResource(sym(root.uri + path))).resolves.toBe(true)
+    }
+    await expect(resourceLogic.isProtectedResource(sym(root.uri + 'settings/other.ttl'))).resolves.toBe(false)
   })
+
+  it('uses the object of a storage link and does not infer a root from ordinary folder names', async () => {
+    const { store, resourceLogic } = createLogic()
+    const root = sym('https://example.com/alice/')
+    store.add(sym('https://example.com/alice/profile/card#me'), sym('http://www.w3.org/ns/pim/space#storage'), root)
+
+    await expect(resourceLogic.isProtectedResource(root.uri + 'settings/privateTypeIndex.ttl')).resolves.toBe(true)
+    await expect(resourceLogic.isProtectedResource(root.uri + 'projects/demo/settings/privateTypeIndex.ttl')).resolves.toBe(false)
+  })
+
+  it('discovers the relevant root when another pod is already in the store', async () => {
+    const { store, fetcher, resourceLogic } = createLogic()
+    const rdfType = sym('http://www.w3.org/1999/02/22-rdf-syntax-ns#type')
+    const storageType = sym('http://www.w3.org/ns/pim/space#Storage')
+    store.add(sym('https://example.com/bob/'), rdfType, storageType)
+    vi.mocked(fetcher.load).mockImplementation(async resource => {
+      if (String(resource) === 'https://example.com/alice/') {
+        store.add(sym('https://example.com/alice/'), rdfType, storageType)
+      }
+      return undefined as never
+    })
+
+    await expect(resourceLogic.isProtectedResource('https://example.com/alice/settings/privateTypeIndex.ttl')).resolves.toBe(true)
+    expect(fetcher.load).toHaveBeenCalledWith(sym('https://example.com/alice/'))
+  })
+
+  it('skips root discovery for ordinary files but still checks their parent access', async () => {
+    const { fetcher, resourceLogic } = createLogic()
+    vi.spyOn(fetcher, 'webOperation').mockResolvedValue(new Response('', {
+      status: 200,
+      headers: { 'wac-allow': 'user="read write"' }
+    }))
+
+    await expect(resourceLogic.isProtectedResource('https://example.com/alice/file.ttl')).resolves.toBe(false)
+    await expect(resourceLogic.isProtectedResource('https://example.com/alice/notsettings/prefs.ttl')).resolves.toBe(false)
+    const metadata = await resourceLogic.fetchMetadataWithDelete(sym('https://example.com/alice/file.ttl'))
+    expect(metadata.access.canDelete).toBe(true)
+    expect(fetcher.load).not.toHaveBeenCalled()
+    expect(fetcher.webOperation).toHaveBeenCalledWith('HEAD', 'https://example.com/alice/')
+
+    vi.mocked(fetcher.webOperation).mockResolvedValue(new Response('', {
+      status: 200,
+      headers: { 'wac-allow': 'user="read"' }
+    }))
+    const readOnlyMetadata = await resourceLogic.fetchMetadataWithDelete(sym('https://example.com/alice/file.ttl'))
+    expect(readOnlyMetadata.access.canDelete).toBe(false)
+    expect(fetcher.load).not.toHaveBeenCalled()
+  })
+
+  it('blocks deletion of folders and matching paths when root discovery fails or finds no root', async () => {
+    const { fetcher, resourceLogic } = createLogic()
+    await expect(resourceLogic.isProtectedResource('https://example.com/alice/settings/')).resolves.toBe(true)
+    vi.mocked(fetcher.load).mockRejectedValueOnce(new Error('unavailable'))
+    await expect(resourceLogic.isProtectedResource('https://example.com/alice/settings/privateTypeIndex.ttl')).resolves.toBe(true)
+  })
+
+  it('does not report delete access when no root can be verified', async () => {
+    const { fetcher, resourceLogic } = createLogic()
+    vi.spyOn(fetcher, 'webOperation').mockResolvedValue(new Response('', {
+      status: 200,
+      headers: { 'wac-allow': 'user="read write"' }
+    }))
+
+    const metadata = await resourceLogic.fetchMetadataWithDelete(sym('https://example.com/alice/settings/'))
+    expect(metadata.access.canDelete).toBe(false)
+  })
+})
+
+describe('createResourceLogic', () => {
 
   it('delegates container helpers', async () => {
     const members = [sym('https://example.com/workspace/item.ttl')]
@@ -302,6 +390,23 @@ describe('createResourceLogic', () => {
         headers: { 'wac-allow': 'user="read write"' }
       })
     })
+
+    const metadata = await resourceLogic.fetchMetadataWithDelete(resource)
+
+    expect(metadata.access.canDelete).toBe(false)
+    expect(store.fetcher.webOperation).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not report delete access for protected paths below a path-based pod root', async () => {
+    const storageRoot = sym('https://example.com/alice/')
+    const resource = sym('https://example.com/alice/settings/privateTypeIndex.ttl')
+    const { resourceLogic, store } = buildResourceLogic({
+      webOperation: async () => new Response('', {
+        status: 200,
+        headers: { 'wac-allow': 'user="read write"' }
+      })
+    })
+    store.each.mockReturnValue([storageRoot])
 
     const metadata = await resourceLogic.fetchMetadataWithDelete(resource)
 

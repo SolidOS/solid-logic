@@ -3,7 +3,7 @@ import { ACL_LINK } from '../acl/aclLogic'
 import { ns } from '../util/ns'
 import { assertSuccessfulHttpResponse, isMissingError } from './resourceHttp'
 import { readWacAccessInfo } from './resourceMetadata'
-import { isProtectedResource } from './protectedResource'
+import { hasProtectedResourcePath, isProtectedResource as isProtectedResourcePolicy } from './protectedResource'
 import { ResourceUploadError, type ResourceAccess, type ResourceAccessWithDelete, type ResourceContent, type ResourceDeleteOptions, type ResourceLogic, type ResourceMetadata, type ResourceMetadataWithDelete, type ResourceUploadResult, type TypeIndexLogic } from '../types'
 import type { AclLogic } from '../types'
 import * as mime from 'mime-types'
@@ -261,8 +261,48 @@ export function createResourceLogic(store, aclLogic: AclLogic, containerLogic, t
     }
   }
 
+  function getStorageRoots(): NamedNode[] {
+    const typedStorageRoots = store.each(null, ns.rdf('type'), ns.space('Storage'))
+    const configuredStorageRoots = store.statementsMatching(null, ns.space('storage'), null, null)
+      .map(statement => statement.object)
+    return [...typedStorageRoots, ...configuredStorageRoots]
+      .filter(node => node.termType === 'NamedNode') as NamedNode[]
+  }
+
+  async function isProtectedResource(resource: string | NamedNode): Promise<boolean> {
+    const node = typeof resource === 'string' ? sym(resource) : resource
+    if (!node.uri.endsWith('/') && !isContainer(node) && !hasProtectedResourcePath(node)) {
+      return false
+    }
+
+    let container = node.uri.endsWith('/') ? node : node.dir()
+
+    while (container) {
+      const currentContainer = container
+      if (getStorageRoots().some(root => root.uri === currentContainer.uri)) {
+        return isProtectedResourcePolicy(node, [container])
+      }
+
+      try {
+        await store.fetcher.load(container)
+      } catch (error) {
+        warn(`Unable to verify storage root for ${node.uri}`, error)
+        return true
+      }
+      if (getStorageRoots().some(root => root.uri === currentContainer.uri)) {
+        return isProtectedResourcePolicy(node, [container])
+      }
+
+      const parent = container.dir()
+      container = parent?.uri === container.uri ? null : parent
+    }
+
+    warn(`Unable to determine storage root for ${node.uri}; deletion is disabled`)
+    return true
+  }
+
   async function canDeleteResource(resourceNode: NamedNode): Promise<boolean> {
-    if (isProtectedResource(resourceNode.uri)) return false
+    if (await isProtectedResource(resourceNode)) return false
 
     const canWriteToParent = await canWriteToParentContainer(resourceNode)
     if (!canWriteToParent) return false
