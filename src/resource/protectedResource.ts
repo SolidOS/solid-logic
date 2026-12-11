@@ -7,6 +7,8 @@ export function isProtectedResource (resource: string | NamedNode): boolean {
     siteUri,
     `${siteUri}profile/`,
     `${siteUri}profile/card`,
+    `${siteUri}profile/card.ttl`,
+    `${siteUri}profile/publicTypeIndex.ttl`,
     `${siteUri}settings/`,
     `${siteUri}settings/prefs.ttl`,
     `${siteUri}settings/privateTypeIndex.ttl`,
