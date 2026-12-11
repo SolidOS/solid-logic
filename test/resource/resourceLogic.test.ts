@@ -63,6 +63,13 @@ function buildResourceLogic(overrides: {
 }
 
 describe('createResourceLogic', () => {
+  it('recognizes protected pod resources', () => {
+    const { resourceLogic } = buildResourceLogic()
+    expect(resourceLogic.isProtectedResource('https://example.com/settings/privateTypeIndex.ttl')).toBe(true)
+    expect(resourceLogic.isProtectedResource(sym('https://example.com/settings/privateTypeIndex.ttl'))).toBe(true)
+    expect(resourceLogic.isProtectedResource('https://example.com/folder/privateTypeIndex.ttl')).toBe(false)
+  })
+
   it('delegates container helpers', async () => {
     const members = [sym('https://example.com/workspace/item.ttl')]
     const { resourceLogic } = buildResourceLogic({
@@ -285,6 +292,21 @@ describe('createResourceLogic', () => {
 
     expect(store.fetcher.load).toHaveBeenCalledWith(root)
     expect(metadata.access.canDelete).toBe(false)
+  })
+
+  it('does not report delete access for protected pod resources', async () => {
+    const resource = sym('https://example.com/settings/privateTypeIndex.ttl')
+    const { resourceLogic, store } = buildResourceLogic({
+      webOperation: async () => new Response('', {
+        status: 200,
+        headers: { 'wac-allow': 'user="read write"' }
+      })
+    })
+
+    const metadata = await resourceLogic.fetchMetadataWithDelete(resource)
+
+    expect(metadata.access.canDelete).toBe(false)
+    expect(store.fetcher.webOperation).toHaveBeenCalledTimes(1)
   })
 
   it('checks a non-empty folder parent rather than its child for delete access', async () => {

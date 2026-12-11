@@ -3,6 +3,7 @@ import { ACL_LINK } from '../acl/aclLogic'
 import { ns } from '../util/ns'
 import { assertSuccessfulHttpResponse, isMissingError } from './resourceHttp'
 import { readWacAccessInfo } from './resourceMetadata'
+import { isProtectedResource } from './protectedResource'
 import { ResourceUploadError, type ResourceAccess, type ResourceAccessWithDelete, type ResourceContent, type ResourceDeleteOptions, type ResourceLogic, type ResourceMetadata, type ResourceMetadataWithDelete, type ResourceUploadResult, type TypeIndexLogic } from '../types'
 import type { AclLogic } from '../types'
 import * as mime from 'mime-types'
@@ -261,6 +262,8 @@ export function createResourceLogic(store, aclLogic: AclLogic, containerLogic, t
   }
 
   async function canDeleteResource(resourceNode: NamedNode): Promise<boolean> {
+    if (isProtectedResource(resourceNode.uri)) return false
+
     const canWriteToParent = await canWriteToParentContainer(resourceNode)
     if (!canWriteToParent) return false
 
@@ -389,6 +392,7 @@ export function createResourceLogic(store, aclLogic: AclLogic, containerLogic, t
     getContainerMemberCount,
     getContainerIndexThing,
     containerHasIndexDocument,
+    isProtectedResource,
     isStorageRoot,
     isHiddenFile,
     isMediaType,
