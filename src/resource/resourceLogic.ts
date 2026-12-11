@@ -270,7 +270,7 @@ export function createResourceLogic(store, aclLogic: AclLogic, containerLogic, t
   }
 
   async function isProtectedResource(resource: string | NamedNode): Promise<boolean> {
-    const node = typeof resource === 'string' ? sym(resource) : resource
+    const node = (typeof resource === 'string' ? sym(resource) : resource).doc()
     if (!node.uri.endsWith('/') && !isContainer(node) && !hasProtectedResourcePath(node)) {
       return false
     }
@@ -286,8 +286,8 @@ export function createResourceLogic(store, aclLogic: AclLogic, containerLogic, t
       try {
         await store.fetcher.load(container)
       } catch (error) {
-        warn(`Unable to verify storage root for ${node.uri}`, error)
-        return true
+        warn(`Unable to load ancestor ${container.uri} while checking deletion protection for ${node.uri}`, error)
+        if (isProtectedResourcePolicy(node, [container])) return true
       }
       if (getStorageRoots().some(root => root.uri === currentContainer.uri)) {
         return isProtectedResourcePolicy(node, [container])

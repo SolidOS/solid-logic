@@ -104,7 +104,7 @@ describe('storage root discovery', () => {
     const storageType = sym('http://www.w3.org/ns/pim/space#Storage')
     store.add(sym('https://example.com/bob/'), rdfType, storageType)
     vi.mocked(fetcher.load).mockImplementation(async resource => {
-      if (String(resource) === 'https://example.com/alice/') {
+      if (String(resource) === String(sym('https://example.com/alice/'))) {
         store.add(sym('https://example.com/alice/'), rdfType, storageType)
       }
       return undefined as never
@@ -112,6 +112,42 @@ describe('storage root discovery', () => {
 
     await expect(resourceLogic.isProtectedResource('https://example.com/alice/settings/privateTypeIndex.ttl')).resolves.toBe(true)
     expect(fetcher.load).toHaveBeenCalledWith(sym('https://example.com/alice/'))
+  })
+
+  it.each([true, false])('uses a storage root past an inaccessible non-protecting ancestor (root already known: %s)', async rootKnown => {
+    const { store, fetcher, resourceLogic } = createLogic()
+    const root = sym('https://example.com/alice/')
+    const folder = sym('https://example.com/alice/private/shared/folder/')
+    const type = sym('http://www.w3.org/1999/02/22-rdf-syntax-ns#type')
+    const storage = sym('http://www.w3.org/ns/pim/space#Storage')
+    if (rootKnown) store.add(root, type, storage)
+    vi.mocked(fetcher.load).mockImplementation(async resource => {
+      if (String(resource) === String(sym('https://example.com/alice/private/'))) throw new Error('inaccessible')
+      if (String(resource) === String(root)) store.add(root, type, storage)
+      return undefined as never
+    })
+    vi.spyOn(fetcher, 'webOperation').mockResolvedValue(new Response('', {
+      status: 200,
+      headers: { 'wac-allow': 'user="read write"' }
+    }))
+
+    await expect(resourceLogic.isProtectedResource(folder)).resolves.toBe(false)
+    const metadata = await resourceLogic.fetchMetadataWithDelete(folder)
+    expect(metadata.access.canDelete).toBe(true)
+    expect(fetcher.load).toHaveBeenCalledWith(sym('https://example.com/alice/private/'))
+    expect(fetcher.webOperation).toHaveBeenCalledWith('HEAD', 'https://example.com/alice/private/shared/')
+  })
+
+  it('blocks deletion if an inaccessible ancestor could be the relevant storage root', async () => {
+    const { store, fetcher, resourceLogic } = createLogic()
+    store.add(sym('https://example.com/alice/'), sym('http://www.w3.org/1999/02/22-rdf-syntax-ns#type'), sym('http://www.w3.org/ns/pim/space#Storage'))
+    vi.mocked(fetcher.load).mockImplementation(async resource => {
+      if (String(resource) === String(sym('https://example.com/alice/private/'))) throw new Error('inaccessible')
+      return undefined as never
+    })
+
+    await expect(resourceLogic.isProtectedResource('https://example.com/alice/private/settings/privateTypeIndex.ttl')).resolves.toBe(true)
+    expect(fetcher.load).toHaveBeenCalledTimes(2)
   })
 
   it('skips root discovery for ordinary files but still checks their parent access', async () => {
