@@ -6,7 +6,7 @@ import { readWacAccessInfo } from './resourceMetadata'
 import { ResourceUploadError, type ResourceAccess, type ResourceAccessWithDelete, type ResourceContent, type ResourceDeleteOptions, type ResourceLogic, type ResourceMetadata, type ResourceMetadataWithDelete, type ResourceUploadResult, type TypeIndexLogic } from '../types'
 import type { AclLogic } from '../types'
 import * as mime from 'mime-types'
-import * as debug from '../util/debug'
+import { log, warn } from '../util/debug'
 
 export function createResourceLogic(store, aclLogic: AclLogic, containerLogic, typeIndexLogic: TypeIndexLogic): ResourceLogic {
   function uploadFiles (
@@ -120,8 +120,7 @@ export function createResourceLogic(store, aclLogic: AclLogic, containerLogic, t
     return store.holds(
       resourceNode,
       ns.rdf('type'),
-      ns.space('Storage'),
-      resourceNode.doc()
+      ns.space('Storage')
     )
   }
 
@@ -247,8 +246,8 @@ export function createResourceLogic(store, aclLogic: AclLogic, containerLogic, t
     return readMetadata(subject, response)
   }
 
-  async function userCanWriteToContainingContainer(resourceNode: NamedNode): Promise<boolean> {
-    const containerNode = store.any(resourceNode, ns.ldp('contains')) || resourceNode.dir()
+  async function canWriteToParentContainer(resourceNode: NamedNode): Promise<boolean> {
+    const containerNode = resourceNode.dir()
     if (!containerNode || containerNode.termType !== 'NamedNode') {
       return false
     }
@@ -261,8 +260,23 @@ export function createResourceLogic(store, aclLogic: AclLogic, containerLogic, t
     }
   }
 
-  async function userCanDeleteResource(resourceNode: NamedNode): Promise<boolean> {
-    return userCanWriteToContainingContainer(resourceNode)
+  async function canDeleteResource(resourceNode: NamedNode): Promise<boolean> {
+    const canWriteToParent = await canWriteToParentContainer(resourceNode)
+    if (!canWriteToParent) return false
+
+    const isContainerResource = resourceNode.uri.endsWith('/') || isContainer(resourceNode)
+    if (!isContainerResource) {
+      // Solid authorizes deleting a file through write access on its parent.
+      return canWriteToParent
+    }
+
+    try {
+      await store.fetcher.load(resourceNode)
+    } catch (err) {
+      warn('Unable to verify container before deletion', err)
+      return false
+    }
+    return !isStorageRoot(resourceNode)
   }
 
   async function fetchMetadata(subject: NamedNode): Promise<ResourceMetadata> {
@@ -305,7 +319,7 @@ export function createResourceLogic(store, aclLogic: AclLogic, containerLogic, t
       }
     }
 
-    const canDelete = await userCanDeleteResource(subject)
+    const canDelete = await canDeleteResource(subject)
     const access: ResourceAccessWithDelete = {
       canEdit: resourceMetadata.access?.canEdit ?? false,
       canManageAccess: resourceMetadata.access?.canManageAccess ?? false,
@@ -354,7 +368,7 @@ export function createResourceLogic(store, aclLogic: AclLogic, containerLogic, t
 
     store.removeDocument(resourceNode)
     store.fetcher.unload(resourceNode.doc())
-    debug.log(`Deleted resource: ${resourceNode.value}`)
+    log(`Deleted resource: ${resourceNode.value}`)
     return deleted
   }
 

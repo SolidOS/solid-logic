@@ -205,8 +205,26 @@ describe('createResourceLogic', () => {
       2,
       storageRoot,
       expect.anything(),
+      expect.anything()
+    )
+  })
+
+  it('recognizes storage roots from type triples in any graph', () => {
+    const { resourceLogic, store } = buildResourceLogic()
+    const storageRoot = sym('https://example.com/')
+
+    store.holds.mockImplementation((subject, predicate, object, graph) =>
+      subject.sameTerm(storageRoot) &&
+      predicate.value === 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' &&
+      object.value === 'http://www.w3.org/ns/pim/space#Storage' &&
+      graph === undefined
+    )
+
+    expect(resourceLogic.isStorageRoot(storageRoot)).toBe(true)
+    expect(store.holds).toHaveBeenCalledWith(
+      storageRoot,
       expect.anything(),
-      storageRoot.doc()
+      expect.anything()
     )
   })
 
@@ -247,6 +265,62 @@ describe('createResourceLogic', () => {
     expect(metadata.contentType).toBe('text/turtle')
     expect(store.fetcher.webOperation).toHaveBeenCalledWith('HEAD', subjectUri)
     expect(store.fetcher.webOperation).toHaveBeenCalledWith('HEAD', containerUri)
+  })
+
+  it('does not report delete access for a storage root even when its parent is writable', async () => {
+    const root = sym('https://example.com/alice/')
+    const { resourceLogic, store } = buildResourceLogic({
+      webOperation: async () => new Response('', {
+        status: 200,
+        headers: { 'wac-allow': 'user="read write"' }
+      })
+    })
+    store.holds.mockImplementation((subject, predicate, object) =>
+      subject.sameTerm(root) &&
+      predicate.value === 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' &&
+      object.value === 'http://www.w3.org/ns/pim/space#Storage'
+    )
+
+    const metadata = await resourceLogic.fetchMetadataWithDelete(root)
+
+    expect(store.fetcher.load).toHaveBeenCalledWith(root)
+    expect(metadata.access.canDelete).toBe(false)
+  })
+
+  it('checks a non-empty folder parent rather than its child for delete access', async () => {
+    const folder = sym('https://example.com/alice/folder/')
+    const child = sym('https://example.com/alice/folder/child.ttl')
+    const { resourceLogic, store } = buildResourceLogic({
+      webOperation: async (_method, uri) => new Response('', {
+        status: 200,
+        headers: { 'wac-allow': uri === 'https://example.com/alice/' ? 'user="read write"' : 'user="read"' }
+      })
+    })
+    store.any.mockImplementation((_subject, predicate) =>
+      predicate.value === 'http://www.w3.org/ns/ldp#contains' ? child : undefined
+    )
+
+    const metadata = await resourceLogic.fetchMetadataWithDelete(folder)
+
+    expect(metadata.access.canDelete).toBe(true)
+    expect(store.fetcher.webOperation).toHaveBeenCalledWith('HEAD', 'https://example.com/alice/')
+    expect(store.fetcher.webOperation).not.toHaveBeenCalledWith('HEAD', child.uri)
+  })
+
+  it('does not report delete access when a container cannot be verified', async () => {
+    const folder = sym('https://example.com/alice/folder/')
+    const { resourceLogic, store } = buildResourceLogic({
+      webOperation: async () => new Response('', {
+        status: 200,
+        headers: { 'wac-allow': 'user="read write"' }
+      })
+    })
+    store.fetcher.load.mockRejectedValue(new Error('Load failed'))
+
+    const metadata = await resourceLogic.fetchMetadataWithDelete(folder)
+
+    expect(metadata.access.canEdit).toBe(true)
+    expect(metadata.access.canDelete).toBe(false)
   })
 
   it('reads access headers even when HEAD omits content-type', async () => {
