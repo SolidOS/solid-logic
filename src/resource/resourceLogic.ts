@@ -6,10 +6,13 @@ import { readWacAccessInfo } from './resourceMetadata'
 import { hasProtectedResourcePath, isProtectedResource as isProtectedResourcePolicy } from './protectedResource'
 import { ResourceUploadError, type ResourceAccess, type ResourceAccessWithDelete, type ResourceContent, type ResourceDeleteOptions, type ResourceLogic, type ResourceMetadata, type ResourceMetadataWithDelete, type ResourceUploadResult, type TypeIndexLogic } from '../types'
 import type { AclLogic } from '../types'
+import { createResourceCopyLogic } from './resourceCopy'
 import * as mime from 'mime-types'
 import { log, warn } from '../util/debug'
 
 export function createResourceLogic(store, aclLogic: AclLogic, containerLogic, typeIndexLogic: TypeIndexLogic): ResourceLogic {
+  const { copyResource, copyContainer } = createResourceCopyLogic(store, containerLogic)
+
   function uploadFiles (
     files: File[],
     destination: string
@@ -421,6 +424,8 @@ export function createResourceLogic(store, aclLogic: AclLogic, containerLogic, t
 
   return {
     uploadFiles,
+    copyResource,
+    copyContainer,
     recursiveDelete,
     deleteResourceAndTypeIndexIfExists,
     fetchMetadata,
