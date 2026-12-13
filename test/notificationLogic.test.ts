@@ -123,6 +123,50 @@ describe('Notification logic', () => {
     }
   })
 
+  it('ignores modern WebSocket errors after close', async () => {
+    const originalWebSocket = globalThis.WebSocket
+    const sockets: FakeWebSocket[] = []
+    class FakeWebSocket {
+      onopen: (() => void) | null = null
+      onmessage: ((event: { data: string }) => void) | null = null
+      onerror: (() => void) | null = null
+      onclose: (() => void) | null = null
+      constructor(readonly url: string) { sockets.push(this) }
+      close() {}
+    }
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
+    try {
+      const descriptionUrl = 'https://pod.example/.well-known/solid'
+      const fetcher = createFetcher(
+        `<${descriptionUrl}>; rel="http://www.w3.org/ns/solid/terms#storageDescription"`
+      )
+      fetcher._fetch.mockResolvedValueOnce(new Response(`
+        @prefix notify: <http://www.w3.org/ns/solid/notifications#> .
+        <https://pod.example/.notifications/WebSocketChannel2023/>
+          notify:channelType notify:WebSocketChannel2023 .
+      `, { headers: { 'content-type': 'text/turtle' } }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({
+          receiveFrom: 'wss://pod.example/.notifications/WebSocketChannel2023/abc'
+        }), { headers: { 'content-type': 'application/ld+json' } }))
+      const onError = vi.fn()
+      const onStateChange = vi.fn()
+      const logic = createLogic(fetcher)
+      const subscription = await logic.subscribeToUpdates(topic, {
+        onChange: vi.fn(),
+        onError,
+        onStateChange
+      })
+
+      subscription?.close()
+      sockets[0].onerror?.()
+
+      expect(onError).not.toHaveBeenCalled()
+      expect(onStateChange).not.toHaveBeenCalledWith('error')
+    } finally {
+      globalThis.WebSocket = originalWebSocket
+    }
+  })
+
   it('subscribes to Updates-Via and sends the topic subscription', async () => {
     const originalWebSocket = globalThis.WebSocket
     const sockets: FakeWebSocket[] = []
@@ -152,6 +196,43 @@ describe('Notification logic', () => {
       sockets[0].onmessage?.({ data: `pub ${topic}` })
       expect(onChange).toHaveBeenCalledOnce()
       subscription?.close()
+    } finally {
+      globalThis.WebSocket = originalWebSocket
+    }
+  })
+
+  it('ignores Updates-Via WebSocket errors after close', async () => {
+    const originalWebSocket = globalThis.WebSocket
+    const sockets: FakeWebSocket[] = []
+    class FakeWebSocket {
+      onopen: (() => void) | null = null
+      onmessage: ((event: { data: string }) => void) | null = null
+      onerror: (() => void) | null = null
+      onclose: (() => void) | null = null
+      constructor(readonly url: string) { sockets.push(this) }
+      send(_message: string) {}
+      close() {}
+    }
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
+    try {
+      const fetcher = createFetcher(null)
+      fetcher.webOperation.mockResolvedValue(new Response(null, {
+        headers: { 'updates-via': 'https://pod.example/updates' }
+      }))
+      const onError = vi.fn()
+      const onStateChange = vi.fn()
+      const logic = createLogic(fetcher)
+      const subscription = await logic.subscribeToUpdates(topic, {
+        onChange: vi.fn(),
+        onError,
+        onStateChange
+      })
+
+      subscription?.close()
+      sockets[0].onerror?.()
+
+      expect(onError).not.toHaveBeenCalled()
+      expect(onStateChange).not.toHaveBeenCalledWith('error')
     } finally {
       globalThis.WebSocket = originalWebSocket
     }
