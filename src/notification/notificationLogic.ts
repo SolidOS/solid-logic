@@ -48,10 +48,10 @@ type Link = {
 function findLinks(linkHeader: string | null, topic: string): Link[] {
   if (!linkHeader) return []
 
-  const links = linkHeader.match(/<[^>]+>\s*;\s*[^,]+/g) || []
+  const links = linkHeader.match(/<[^>]+>\s*;\s*(?:[^",]|"(?:\\.|[^"\\])*")+/g) || []
   const result: Link[] = []
   for (const link of links) {
-    const match = link.match(/<([^>]+)>\s*;\s*([^,]+)/)
+    const match = link.match(/<([^>]+)>\s*;\s*((?:[^",]|"(?:\\.|[^"\\])*")+)/)
     if (!match) continue
 
     const relations = match[2].match(/(?:^|;)\s*rel\s*=\s*(?:"([^"]+)"|([^;,\s]+))/i)
@@ -76,13 +76,18 @@ function channelTypeName(type: string): string {
     : type
 }
 
-function readDescriptionChannels(
+async function readDescriptionChannels(
   content: string,
   descriptionUrl: string,
   contentType = 'text/turtle'
-): NotificationChannel[] {
+): Promise<NotificationChannel[]> {
   const description = graph()
-  parse(content, description, descriptionUrl, contentType)
+  await new Promise<void>((resolve, reject) => {
+    parse(content, description, descriptionUrl, contentType, error => {
+      if (error) reject(error)
+      else resolve()
+    })
+  })
 
   const channels: NotificationChannel[] = []
   const channelTypes = new Map<string, string>()
@@ -161,7 +166,11 @@ async function discoverNotificationChannels(
     findLink(linkHeader, topic, DESCRIBED_BY_RELATION)
 
   if (descriptionUrl) {
-    channels.push(...await fetchDescriptionChannels(fetcher, descriptionUrl))
+    try {
+      channels.push(...await fetchDescriptionChannels(fetcher, descriptionUrl))
+    } catch (error) {
+      if (channels.length === 0) throw error
+    }
   } else if (channels.length === 0) {
     const topicUrl = new URL(topic)
     channels.push(...await fetchDescriptionChannels(
@@ -219,6 +228,7 @@ async function subscribeToWebSocketUpdates(
   let socket: WebSocket | undefined
 
   const reportError = (error: unknown) => {
+    if (closed) return
     const normalized = normalizeNotificationError(error)
     handlers.onStateChange?.('error')
     handlers.onError(normalized)
@@ -241,7 +251,10 @@ async function subscribeToWebSocketUpdates(
           handlers.onChange()
         }
       }
-      socket.onerror = () => reportError(new Error('WebSocket notification channel failed'))
+      socket.onerror = () => {
+        if (closed) return
+        reportError(new Error('WebSocket notification channel failed'))
+      }
       socket.onclose = () => {
         if (closed) return
         handlers.onStateChange?.('disconnected')
@@ -252,7 +265,7 @@ async function subscribeToWebSocketUpdates(
         retryDelay = Math.min(retryDelay * 2, 30000)
       }
     } catch (error) {
-      reportError(error)
+      if (!closed) reportError(error)
     }
   }
 
@@ -275,6 +288,36 @@ async function subscribeToStreamingUpdates(
   const channel = channels.find(candidate => candidate.type === 'StreamingHTTPChannel2023')
   if (!channel) return null
 
+  if (channel.source === 'description') {
+    const response = await fetcher._fetch(channel.url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        Accept: 'application/ld+json',
+        'Content-Type': 'application/ld+json'
+      },
+      body: JSON.stringify({
+        '@context': {
+          notify: NOTIFICATION_NAMESPACE,
+          topic: 'notify:topic'
+        },
+        '@type': `${NOTIFICATION_NAMESPACE}StreamingHTTPChannel2023`,
+        topic: { '@id': topic }
+      })
+    })
+    if (!response.ok) {
+      throw new Error(
+        `Streaming notification subscription failed: ${response.status} ${response.statusText || ''}`.trim()
+      )
+    }
+    const subscription = await response.json() as { receiveFrom?: unknown }
+    const receiveFrom = subscription.receiveFrom
+    if (typeof receiveFrom !== 'string' || !receiveFrom) {
+      throw new Error('Streaming notification subscription did not return receiveFrom')
+    }
+    channel.url = receiveFrom
+  }
+
   let closed = false
   let retryTimer: ReturnType<typeof setTimeout> | undefined
   let retryDelay = 1000
@@ -282,6 +325,7 @@ async function subscribeToStreamingUpdates(
   let controller: AbortController | undefined
 
   const reportError = (error: unknown) => {
+    if (closed) return
     const normalized = normalizeNotificationError(error)
     handlers.onStateChange?.('error')
     handlers.onError(normalized)
@@ -386,12 +430,18 @@ async function subscribeToUpdatesVia(
         retryDelay = 1500
       }
       socket.onmessage = event => {
-        if (typeof event.data === 'string' && event.data.startsWith('pub ')) {
+        if (closed || typeof event.data !== 'string') return
+        if (event.data === 'ping' || event.data.startsWith('ping ')) {
+          socket?.send(`pong ${event.data.slice(5)}`)
+        } else if (event.data.startsWith('pub ')) {
           handlers.onStateChange?.('changed')
           handlers.onChange()
         }
       }
-      socket.onerror = () => reportError(new Error('Updates-Via WebSocket failed'))
+      socket.onerror = () => {
+        if (closed) return
+        reportError(new Error('Updates-Via WebSocket failed'))
+      }
       socket.onclose = () => {
         if (closed) return
         handlers.onStateChange?.('disconnected')
@@ -402,7 +452,7 @@ async function subscribeToUpdatesVia(
         retryDelay = Math.min(retryDelay * 2, 30000)
       }
     } catch (error) {
-      reportError(error)
+      if (!closed) reportError(error)
     }
   }
 
