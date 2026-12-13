@@ -1005,7 +1005,7 @@ export function createAclLogic(store): AclLogic {
     me: NamedNode,
     options: {
         defaultForNew?: boolean,
-        public?: []
+        public?: AccessMode[]
     }
     ): Promise<NamedNode> {
     const aclDoc = store.any(
@@ -1085,7 +1085,7 @@ export function createAclLogic(store): AclLogic {
     aclURI: string,
     options: {
             defaultForNew?: boolean,
-            public?: []
+            public?: AccessMode[]
         } = {}
     ): string | undefined {
         const optPublic = options.public || []
