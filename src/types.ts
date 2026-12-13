@@ -106,13 +106,13 @@ export interface AclLogic {
     setACLUserPublic: (docURI: string, me: NamedNode,
         options: {
             defaultForNew?: boolean,
-            public?: []
+            public?: AccessMode[]
         }
     ) => Promise<NamedNode>,
     genACLText: (docURI: string, me: NamedNode, aclURI: string,
         options: {
             defaultForNew?: boolean,
-            public?: []
+            public?: AccessMode[]
         }
     ) => string | undefined
     Authenticated: AccessSubject

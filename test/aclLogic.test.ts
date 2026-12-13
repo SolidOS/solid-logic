@@ -139,7 +139,8 @@ describe('createAclLogic', () => {
     store = {
       fetcher,
       updater: new UpdateManager(new Store()),
-      any: vi.fn()
+      any: vi.fn(),
+      sym
     } as unknown as Store & {
       fetcher: typeof fetcher
       any: ReturnType<typeof vi.fn>
@@ -207,6 +208,48 @@ describe('createAclLogic', () => {
 
   it('exports the ACL link relation constant', () => {
     expect(ACL_LINK.value).toBe('http://www.iana.org/assignments/link-relations/acl')
+  })
+
+  it('writes owner and public grants through the store-bound ACL logic', async () => {
+    const docURI = 'https://pod.example/schedule/details.ttl'
+    const aclURI = `${docURI}.acl`
+    const me = sym('https://pod.example/profile#me')
+    const aclDoc = sym(aclURI)
+    store.any.mockReturnValue(aclDoc)
+    store.fetcher.webOperation.mockResolvedValue({ ok: true })
+
+    await expect(aclLogic.setACLUserPublic(docURI, me, {
+      public: ['Read']
+    })).resolves.toBe(aclDoc)
+
+    const request = store.fetcher.webOperation.mock.calls[0][2]
+    const aclGraph = new Store()
+    parse(request.data, aclGraph, aclURI, 'text/turtle')
+    const acl = (uri: string) => sym(uri)
+    const ownerAuthorization = aclGraph.any(undefined, acl(`${ACL}agent`), me)
+    const publicAuthorization = aclGraph.any(
+      undefined,
+      acl(`${ACL}agentClass`),
+      sym('http://xmlns.com/foaf/0.1/Agent')
+    )
+
+    expect(ownerAuthorization).not.toBeNull()
+    expect(aclGraph.holds(ownerAuthorization, acl(`${ACL}mode`), acl(`${ACL}Read`))).toBe(true)
+    expect(aclGraph.holds(ownerAuthorization, acl(`${ACL}mode`), acl(`${ACL}Write`))).toBe(true)
+    expect(aclGraph.holds(ownerAuthorization, acl(`${ACL}mode`), acl(`${ACL}Control`))).toBe(true)
+    expect(publicAuthorization).not.toBeNull()
+    expect(aclGraph.holds(publicAuthorization, acl(`${ACL}mode`), acl(`${ACL}Read`))).toBe(true)
+    expect(aclGraph.holds(publicAuthorization, acl(`${ACL}mode`), acl(`${ACL}Write`))).toBe(false)
+  })
+
+  it('rejects a non-OK ACL response from the store-bound writer', async () => {
+    const docURI = 'https://pod.example/schedule/results.ttl'
+    store.any.mockReturnValue(sym(`${docURI}.acl`))
+    store.fetcher.webOperation.mockResolvedValue({ ok: false, error: 'denied' })
+
+    await expect(aclLogic.setACLUserPublic(docURI, sym(owner), {
+      public: ['Read', 'Write']
+    })).rejects.toThrow('Error writing ACL text')
   })
 
   it('maps roles to ACL modes and back', () => {
