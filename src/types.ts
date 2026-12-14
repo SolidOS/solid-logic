@@ -3,7 +3,7 @@ import type { ACLContext, AccessMode, AccessSubject, Authorization, PatchPlan } 
 import { LiveStore, NamedNode, Statement } from 'rdflib'
 import type { AccessControlSubject } from './acl/accessControlSubjects'
 import type { AccessRole, ContainerAccessScope, PublicAccessRole } from './acl/aclLogic'
-import type { NotificationLogic } from './notification/notificationLogic'
+import type { NotificationLogic, NotificationState } from './notification/notificationLogic'
 
 export type AppDetails = {
     noun: string
@@ -186,7 +186,24 @@ export type ResourceContent = {
     metadata: ResourceMetadata
 }
 
+export interface ResourceSubscription {
+    close: () => void
+}
+
+export interface ResourceSubscriptionHandlers {
+    signal?: AbortSignal
+    onRefresh?: () => void
+    onError?: (error: Error) => void
+    onStateChange?: (state: NotificationState) => void
+}
+
 export interface ResourceLogic {
+    /** Forces a reload; failed loads retain the document's previous RDF content. */
+    refreshResource: (uri: string) => Promise<void>,
+    subscribeToResource: (
+        uri: string,
+        handlers?: ResourceSubscriptionHandlers
+    ) => Promise<ResourceSubscription | null>,
     uploadFiles: (
         files: File[],
         destination: string

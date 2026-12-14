@@ -1,15 +1,231 @@
-import { NamedNode, sym, Util } from 'rdflib'
+import { graph, NamedNode, parse, sym, Util, type Statement } from 'rdflib'
 import { ACL_LINK } from '../acl/aclLogic'
 import { ns } from '../util/ns'
 import { assertSuccessfulHttpResponse, isMissingError } from './resourceHttp'
 import { readWacAccessInfo } from './resourceMetadata'
 import { hasProtectedResourcePath, isProtectedResource as isProtectedResourcePolicy } from './protectedResource'
-import { ResourceUploadError, type ResourceAccess, type ResourceAccessWithDelete, type ResourceContent, type ResourceDeleteOptions, type ResourceLogic, type ResourceMetadata, type ResourceMetadataWithDelete, type ResourceUploadResult, type TypeIndexLogic } from '../types'
+import { ResourceUploadError, type ResourceAccess, type ResourceAccessWithDelete, type ResourceContent, type ResourceDeleteOptions, type ResourceLogic, type ResourceMetadata, type ResourceMetadataWithDelete, type ResourceSubscriptionHandlers, type ResourceUploadResult, type TypeIndexLogic } from '../types'
 import type { AclLogic } from '../types'
 import * as mime from 'mime-types'
-import { log, warn } from '../util/debug'
+import { error as logError, log, warn } from '../util/debug'
+import type { NotificationLogic } from '../notification/notificationLogic'
 
-export function createResourceLogic(store, aclLogic: AclLogic, containerLogic, typeIndexLogic: TypeIndexLogic): ResourceLogic {
+type RefreshWaiter = {
+  resolve: () => void
+  reject: (error: Error) => void
+}
+
+type PendingRefresh = {
+  action: () => void
+  dirty: boolean
+  refreshing: boolean
+  scheduled: boolean
+  waiters: RefreshWaiter[]
+}
+
+export function createResourceLogic(
+  store,
+  aclLogic: AclLogic,
+  containerLogic,
+  typeIndexLogic: TypeIndexLogic,
+  notification: NotificationLogic
+): ResourceLogic {
+  const pendingRefreshes = new Map<string, PendingRefresh>()
+
+  function finishRefresh(uri: string, pending: PendingRefresh, error?: Error) {
+    pendingRefreshes.delete(uri)
+    pending.waiters.forEach(waiter => {
+      if (error) waiter.reject(error)
+      else waiter.resolve()
+    })
+  }
+
+  function runRefresh(uri: string, pending: PendingRefresh) {
+    pending.scheduled = false
+    pending.refreshing = true
+    const document = sym(uri).doc()
+    Promise.resolve().then(async () => {
+      pending.dirty = false
+      const previousStatements: Statement[] = store.statementsMatching(
+        undefined, undefined, undefined, document
+      ).slice()
+      try {
+        const response = await store.fetcher.load(document, {
+          force: true,
+          noMeta: true,
+          clearPreviousData: false
+        })
+        let refreshedStatements = store.statementsMatching(
+          undefined, undefined, undefined, document
+        ).slice()
+        if (typeof response?.responseText === 'string') {
+          const refreshedGraph = graph()
+          const contentType = response.headers?.get('content-type')?.split(';')[0] || 'text/turtle'
+          await new Promise<void>((resolve, reject) => {
+            parse(response.responseText, refreshedGraph, document.uri, contentType, error => {
+              if (error) reject(error)
+              else resolve()
+            })
+          })
+          refreshedStatements = refreshedGraph.statementsMatching(
+            undefined, undefined, undefined, document
+          )
+        }
+        store.removeMatches(undefined, undefined, undefined, document)
+        refreshedStatements.forEach(statement => {
+          store.add(statement.subject, statement.predicate, statement.object, statement.graph)
+        })
+      } catch (cause) {
+        // Clear failed fetch metadata and any partial statements before restoring
+        // the document snapshot.
+        store.fetcher.unload?.(document)
+        store.removeMatches(undefined, undefined, undefined, document)
+        previousStatements.forEach(statement => {
+          store.add(statement.subject, statement.predicate, statement.object, statement.graph)
+        })
+        throw cause
+      }
+    }).then(() => {
+      pending.refreshing = false
+      if (pending.dirty) {
+        scheduleRefresh(uri, pending)
+      } else {
+        finishRefresh(uri, pending)
+      }
+    }, (cause: unknown) => {
+      const refreshError = cause instanceof Error ? cause : new Error(String(cause))
+      finishRefresh(uri, pending, refreshError)
+    })
+  }
+
+  function scheduleRefresh(uri: string, pending: PendingRefresh) {
+    if (pending.scheduled || pending.refreshing) return
+    pending.scheduled = true
+    const document = sym(uri).doc()
+    try {
+      if (store.updater?.requestDownstreamAction) {
+        store.updater.requestDownstreamAction(document, pending.action)
+      } else {
+        pending.action()
+      }
+    } catch (cause) {
+      finishRefresh(
+        uri,
+        pending,
+        cause instanceof Error ? cause : new Error(String(cause))
+      )
+    }
+  }
+
+  function refreshResource(uri: string): Promise<void> {
+    const documentUri = sym(uri).doc().uri
+    return new Promise<void>((resolve, reject) => {
+      let pending = pendingRefreshes.get(documentUri)
+      if (!pending) {
+        const newPending: PendingRefresh = {
+          action: () => runRefresh(documentUri, newPending),
+          dirty: false,
+          refreshing: false,
+          scheduled: false,
+          waiters: []
+        }
+        pending = newPending
+        pendingRefreshes.set(documentUri, pending)
+      }
+      pending.waiters.push({ resolve, reject })
+      pending.dirty = true
+      scheduleRefresh(documentUri, pending)
+    })
+  }
+
+  async function subscribeToResource(
+    uri: string,
+    handlers: ResourceSubscriptionHandlers = {}
+  ) {
+    const documentUri = sym(uri).doc().uri
+    let closed = false
+    let refreshing = false
+    let refreshPending = false
+    let refreshScheduled = false
+    let notificationSubscription: Awaited<ReturnType<NotificationLogic['subscribeToUpdates']>> = null
+    const close = () => {
+      if (closed) return
+      closed = true
+      refreshPending = false
+      handlers.signal?.removeEventListener('abort', close)
+      notificationSubscription?.close()
+    }
+
+    if (handlers.signal?.aborted) return null
+    handlers.signal?.addEventListener('abort', close, { once: true })
+
+    const reportError = (cause: unknown) => {
+      if (closed) return
+      const refreshError = cause instanceof Error ? cause : new Error(String(cause))
+      if (handlers.onError) {
+        handlers.onError(refreshError)
+      } else {
+        logError(`Resource subscription failed for ${documentUri}`, refreshError)
+      }
+    }
+
+    const processRefreshes = async () => {
+      if (refreshing || closed) return
+      refreshing = true
+      try {
+        while (refreshPending && !closed) {
+          refreshPending = false
+          try {
+            await refreshResource(documentUri)
+            if (!closed) handlers.onRefresh?.()
+          } catch (cause) {
+            reportError(cause)
+          }
+        }
+      } finally {
+        refreshing = false
+        if (refreshPending && !closed) scheduleRefreshProcessing()
+      }
+    }
+
+    const scheduleRefreshProcessing = () => {
+      if (refreshing || refreshScheduled || closed) return
+      refreshScheduled = true
+      queueMicrotask(() => {
+        refreshScheduled = false
+        if (!closed) void processRefreshes()
+      })
+    }
+
+    try {
+      notificationSubscription = await notification.subscribeToUpdates(documentUri, {
+        onChange: () => {
+          if (closed) return
+          refreshPending = true
+          scheduleRefreshProcessing()
+        },
+        onError: reportError,
+        onStateChange: state => {
+          if (!closed) handlers.onStateChange?.(state)
+        }
+      })
+    } catch (cause) {
+      close()
+      throw cause
+    }
+
+    if (closed) {
+      notificationSubscription?.close()
+      return null
+    }
+    if (!notificationSubscription) {
+      close()
+      return null
+    }
+
+    return { close }
+  }
+
   function uploadFiles (
     files: File[],
     destination: string
@@ -420,6 +636,8 @@ export function createResourceLogic(store, aclLogic: AclLogic, containerLogic, t
   }
 
   return {
+    refreshResource,
+    subscribeToResource,
     uploadFiles,
     recursiveDelete,
     deleteResourceAndTypeIndexIfExists,

@@ -54,7 +54,7 @@ export function createSolidLogic(specialFetch: { fetch: (url: any, requestInit: 
     const notification = createNotificationLogic(store)
     const typeIndex = createTypeIndexLogic(store, authn, profile, utilityLogic)
     const directory = createDirectoryLogic(store, authn, typeIndex)
-    const resource = createResourceLogic(store, acl, containerLogic, typeIndex)
+    const resource = createResourceLogic(store, acl, containerLogic, typeIndex, notification)
     debug.log('SolidAuthnLogic initialized')
 
     function load(doc: NamedNode | NamedNode[] | string) {

@@ -92,7 +92,7 @@ describe('resourceLogic', () => {
   })
 
   it('deletes container members before deleting the container itself', async () => {
-    const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic)
+    const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic, {} as any)
     const container = sym('https://example.com/container/')
     const member = sym('https://example.com/container/member.txt')
 
@@ -112,7 +112,7 @@ describe('resourceLogic', () => {
   })
 
   it('invokes type index cleanup when deleteTypeIndexes is true', async () => {
-    const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic)
+    const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic, {} as any)
     const resource = sym('https://example.com/resource.ttl')
     const user = sym('https://example.com/profile/card#me')
 
@@ -124,7 +124,7 @@ describe('resourceLogic', () => {
   })
 
   it('treats a missing resource as already deleted', async () => {
-    const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic)
+    const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic, {} as any)
     const resource = sym('https://example.com/missing.ttl')
 
     containerLogic.isContainer.mockReturnValue(false)
@@ -135,7 +135,7 @@ describe('resourceLogic', () => {
   })
 
   it('surfaces document cleanup failures instead of reporting success', async () => {
-    const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic)
+    const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic, {} as any)
     const resource = sym('https://example.com/resource.ttl')
 
     containerLogic.isContainer.mockReturnValue(false)
@@ -150,7 +150,7 @@ describe('resourceLogic', () => {
   })
 
   it('recognizes only profile-card.ttl WebIDs', () => {
-    const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic)
+    const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic, {} as any)
 
     expect(resourceLogic.isWebId(sym('https://alice.example.com/profile/card.ttl#me'))).toBe(true)
     expect(resourceLogic.isWebId(sym('https://alice.example.com/profile/card#me'))).toBe(false)
@@ -158,7 +158,7 @@ describe('resourceLogic', () => {
   })
 
   it('uploads image files to the destination and adds the MIME extension when needed', async () => {
-    const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic)
+    const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic, {} as any)
     const file = new File(['image'], 'photo', { type: 'image/jpeg' })
 
     const [result] = await resourceLogic.uploadFiles(
@@ -200,7 +200,7 @@ describe('resourceLogic', () => {
   })
 
   it('returns structured per-file failures without preventing other uploads', async () => {
-    const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic)
+    const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic, {} as any)
     const quotaFile = new File(['large'], 'quota.txt', { type: 'text/plain' })
     const successfulFile = new File(['ok'], 'ok.txt', { type: 'text/plain' })
     const unknownErrorFile = new File(['bad'], 'unknown-error.txt', { type: 'text/plain' })
