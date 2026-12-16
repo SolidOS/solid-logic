@@ -49,42 +49,57 @@ export function createResourceLogic(
       const previousStatements: Statement[] = store.statementsMatching(
         undefined, undefined, undefined, document
       ).slice()
-      try {
-        const response = await store.fetcher.load(document, {
-          force: true,
-          noMeta: true,
-          clearPreviousData: false
+      const requestOptions = store.fetcher.initFetchOptions(document.uri, {
+        force: true,
+        noMeta: true,
+        clearPreviousData: false
+      })
+      const response = await store.fetcher._fetch(
+        requestOptions.actualProxyURI ?? document.uri,
+        requestOptions
+      )
+      assertSuccessfulHttpResponse(response, 'GET')
+      const responseText = await response.text()
+      const refreshedGraph = graph()
+      const contentType = response.headers.get('content-type')?.split(';')[0] || 'text/turtle'
+      await new Promise<void>((resolve, reject) => {
+        parse(responseText, refreshedGraph, document.uri, contentType, error => {
+          if (error) reject(error)
+          else resolve()
         })
-        let refreshedStatements = store.statementsMatching(
-          undefined, undefined, undefined, document
-        ).slice()
-        if (typeof response?.responseText === 'string') {
-          const refreshedGraph = graph()
-          const contentType = response.headers?.get('content-type')?.split(';')[0] || 'text/turtle'
-          await new Promise<void>((resolve, reject) => {
-            parse(response.responseText, refreshedGraph, document.uri, contentType, error => {
-              if (error) reject(error)
-              else resolve()
-            })
-          })
-          refreshedStatements = refreshedGraph.statementsMatching(
-            undefined, undefined, undefined, document
-          )
+      })
+
+      const refreshedStatements = refreshedGraph.statementsMatching(
+        undefined, undefined, undefined, document
+      )
+      const currentStatements: Statement[] = store.statementsMatching(
+        undefined, undefined, undefined, document
+      ).slice()
+      const locallyAdded = currentStatements.filter(current =>
+        !previousStatements.some(previous => previous.equals(current))
+      )
+      const locallyRemoved = previousStatements.filter(previous =>
+        !currentStatements.some(current => current.equals(previous))
+      )
+      const mergedStatements = refreshedStatements.filter(refreshed =>
+        !locallyRemoved.some(removed => removed.equals(refreshed))
+      )
+      locallyAdded.forEach(local => {
+        if (!mergedStatements.some(statement => statement.equals(local))) {
+          mergedStatements.push(local)
         }
-        store.removeMatches(undefined, undefined, undefined, document)
-        refreshedStatements.forEach(statement => {
+      })
+
+      currentStatements.forEach(current => {
+        if (!mergedStatements.some(statement => statement.equals(current))) {
+          store.removeStatement(current)
+        }
+      })
+      mergedStatements.forEach(statement => {
+        if (!currentStatements.some(current => current.equals(statement))) {
           store.add(statement.subject, statement.predicate, statement.object, statement.graph)
-        })
-      } catch (cause) {
-        // Clear failed fetch metadata and any partial statements before restoring
-        // the document snapshot.
-        store.fetcher.unload?.(document)
-        store.removeMatches(undefined, undefined, undefined, document)
-        previousStatements.forEach(statement => {
-          store.add(statement.subject, statement.predicate, statement.object, statement.graph)
-        })
-        throw cause
-      }
+        }
+      })
     }).then(() => {
       pending.refreshing = false
       if (pending.dirty) {
@@ -206,7 +221,12 @@ export function createResourceLogic(
         },
         onError: reportError,
         onStateChange: state => {
-          if (!closed) handlers.onStateChange?.(state)
+          if (closed) return
+          if (state === 'connected') {
+            refreshPending = true
+            scheduleRefreshProcessing()
+          }
+          handlers.onStateChange?.(state)
         }
       })
     } catch (cause) {

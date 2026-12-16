@@ -19,7 +19,16 @@ function buildResourceLogic(overrides: {
   const store = {
     fetcher: {
       webOperation: vi.fn(overrides.webOperation ?? (async () => { throw new Error('unexpected webOperation') })),
-      _fetch: vi.fn(async (..._args: any[]) => ({ ok: true })),
+      _fetch: vi.fn(async (..._args: any[]) => new Response('', {
+        headers: { 'content-type': 'text/turtle' }
+      })),
+      initFetchOptions: vi.fn((uri, options) => ({
+        ...options,
+        actualProxyURI: uri,
+        baseURI: uri,
+        headers: { accept: 'text/turtle' },
+        method: 'GET'
+      })),
       getHeader: vi.fn().mockReturnValue([]),
       load: vi.fn().mockResolvedValue(undefined),
       unload: vi.fn()
@@ -590,7 +599,7 @@ describe('createResourceLogic', () => {
       const [uri, options] = args as [string, { method?: string }]
 
       if (options.method === 'DELETE' && uri.endsWith('.acl')) {
-        return { ok: true }
+        return new Response('', { status: 200 })
       }
 
       if (options.method === 'DELETE' && uri === childUri) {
@@ -598,13 +607,13 @@ describe('createResourceLogic', () => {
       }
 
       if (options.method === 'DELETE' && uri === rootUri) {
-        return { ok: true }
+        return new Response('', { status: 200 })
       }
 
       throw new Error(`unexpected delete: ${options.method} ${uri}`)
     })
 
-    await expect(resourceLogic.recursiveDelete(rootNode as any)).resolves.toEqual({ ok: true })
+    await expect(resourceLogic.recursiveDelete(rootNode as any)).resolves.toMatchObject({ ok: true })
 
     expect(store.fetcher._fetch).toHaveBeenCalledWith(childUri, { method: 'DELETE' })
     expect(store.fetcher._fetch).toHaveBeenCalledWith(rootUri, { method: 'DELETE' })
@@ -636,14 +645,14 @@ describe('createResourceLogic', () => {
       webOperation: async () => ({ ok: true, headers: new Headers({ 'content-type': 'text/turtle' }), responseText: 'ok' })
     })
 
-    store.fetcher._fetch.mockResolvedValue({ ok: true })
+    store.fetcher._fetch.mockResolvedValue(new Response('', { status: 200 }))
 
     await expect(resourceLogic.deleteResourceAndTypeIndexIfExists(sym(resourceUri), userNode)).resolves.toBeUndefined()
     expect(typeIndexLogic.deleteTypeIndexRegistrationForResource).toHaveBeenCalledWith(sym(resourceUri), userNode)
     expect(store.fetcher._fetch).toHaveBeenCalledWith(resourceUri, { method: 'DELETE' })
   })
 
-  it('forces a document reload for resource refreshes', async () => {
+  it('prepares an uncached request for resource refreshes', async () => {
     const { resourceLogic, store } = buildResourceLogic()
     const uri = 'https://example.com/workspace/doc.ttl#subject'
 
@@ -653,18 +662,20 @@ describe('createResourceLogic', () => {
       sym(uri).doc(),
       expect.any(Function)
     )
-    expect(store.fetcher.load).toHaveBeenCalledWith(sym(uri).doc(), {
+    expect(store.fetcher.initFetchOptions).toHaveBeenCalledWith(sym(uri).doc().uri, {
       force: true,
       noMeta: true,
       clearPreviousData: false
     })
+    expect(store.fetcher._fetch).toHaveBeenCalledOnce()
   })
 
   it.each(['network', 'http', 'body', 'parse'])('retains existing RDF after a %s refresh failure', async failure => {
     const store = graph()
     const document = sym('https://example.com/doc.ttl')
     const predicate = sym('https://example.com/value')
-    const original = store.add(document, predicate, 'original', document)
+    store.add(document, predicate, 'original', document)
+    const original = store.statementsMatching(undefined, undefined, undefined, document)[0]
     const otherDocument = sym('https://example.com/other.ttl')
     store.add(otherDocument, predicate, 'unrelated', otherDocument)
     const fetch = vi.fn<Fetcher['_fetch']>()
@@ -723,6 +734,76 @@ describe('createResourceLogic', () => {
     expect(store.holds(otherDocument, predicate, 'unrelated', otherDocument)).toBe(true)
   })
 
+  it('preserves local edits made while a refresh is pending', async () => {
+    const store = graph()
+    const document = sym('https://example.com/doc.ttl')
+    const predicate = sym('https://example.com/value')
+    store.add(document, predicate, 'original', document)
+    const original = store.statementsMatching(undefined, undefined, undefined, document)[0]
+    const fetch = vi.fn<Fetcher['_fetch']>()
+    let finishResponse!: (response: Response) => void
+    fetch.mockReturnValue(new Promise(resolve => {
+      finishResponse = resolve
+    }))
+    new Fetcher(store, { fetch })
+    const resourceLogic = createResourceLogic(store, {} as AclLogic, {}, {} as TypeIndexLogic, {
+      discoverNotificationChannels: vi.fn(),
+      subscribeToUpdates: vi.fn(),
+      subscribeToStreamingUpdates: vi.fn(),
+      subscribeToWebSocketUpdates: vi.fn()
+    })
+
+    const refresh = resourceLogic.refreshResource(document.uri)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
+    store.removeStatement(original)
+    store.add(document, predicate, 'local', document)
+    finishResponse(new Response(
+      '<https://example.com/doc.ttl> <https://example.com/value> "original" .\n' +
+      '<https://example.com/doc.ttl> <https://example.com/value> "refreshed" .',
+      { headers: { 'content-type': 'text/turtle' } }
+    ))
+
+    await refresh
+
+    expect(store.holds(document, predicate, 'original', document)).toBe(false)
+    expect(store.holds(document, predicate, 'local', document)).toBe(true)
+    expect(store.holds(document, predicate, 'refreshed', document)).toBe(true)
+  })
+
+  it('keeps local edits when a refresh fails after the edits are made', async () => {
+    const store = graph()
+    const document = sym('https://example.com/doc.ttl')
+    const predicate = sym('https://example.com/value')
+    store.add(document, predicate, 'original', document)
+    const original = store.statementsMatching(undefined, undefined, undefined, document)[0]
+    const fetch = vi.fn<Fetcher['_fetch']>()
+    let finishResponse!: (response: Response) => void
+    fetch.mockReturnValue(new Promise(resolve => {
+      finishResponse = resolve
+    }))
+    new Fetcher(store, { fetch })
+    const resourceLogic = createResourceLogic(store, {} as AclLogic, {}, {} as TypeIndexLogic, {
+      discoverNotificationChannels: vi.fn(),
+      subscribeToUpdates: vi.fn(),
+      subscribeToStreamingUpdates: vi.fn(),
+      subscribeToWebSocketUpdates: vi.fn()
+    })
+
+    const refresh = resourceLogic.refreshResource(document.uri)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
+    store.removeStatement(original)
+    store.add(document, predicate, 'local', document)
+    finishResponse(new Response(
+      '<https://example.com/doc.ttl> <https://example.com/value> "partial" .\n@prefix broken',
+      { headers: { 'content-type': 'text/turtle' } }
+    ))
+
+    await expect(refresh).rejects.toThrow()
+
+    expect(store.holds(document, predicate, 'original', document)).toBe(false)
+    expect(store.holds(document, predicate, 'local', document)).toBe(true)
+  })
+
   it('coalesces simultaneous notifications into one refresh', async () => {
     let handlers: NotificationHandlers | undefined
     const notification = {
@@ -742,24 +823,26 @@ describe('createResourceLogic', () => {
     handlers?.onChange()
     await vi.waitFor(() => expect(onRefresh).toHaveBeenCalledOnce())
 
-    expect(store.fetcher.load).toHaveBeenCalledOnce()
+    expect(store.fetcher._fetch).toHaveBeenCalledOnce()
     subscription?.close()
   })
 
   it('coalesces two consumers refreshing subjects in the same document', async () => {
     const { resourceLogic, store } = buildResourceLogic()
     let finishLoad!: () => void
-    store.fetcher.load.mockReturnValue(new Promise(resolve => {
-      finishLoad = () => resolve(undefined)
+    store.fetcher._fetch.mockReturnValue(new Promise(resolve => {
+      finishLoad = () => resolve(new Response('', {
+        headers: { 'content-type': 'text/turtle' }
+      }))
     }))
 
     const first = resourceLogic.refreshResource('https://example.com/doc.ttl#first')
     const second = resourceLogic.refreshResource('https://example.com/doc.ttl#second')
-    await vi.waitFor(() => expect(store.fetcher.load).toHaveBeenCalledOnce())
+    await vi.waitFor(() => expect(store.fetcher._fetch).toHaveBeenCalledOnce())
     finishLoad()
     await Promise.all([first, second])
 
-    expect(store.fetcher.load).toHaveBeenCalledOnce()
+    expect(store.fetcher._fetch).toHaveBeenCalledOnce()
   })
 
   it('refreshes on notifications, reports refresh failures, and closes the transport', async () => {
@@ -785,16 +868,16 @@ describe('createResourceLogic', () => {
 
     notificationHandlers?.onChange()
     await vi.waitFor(() => expect(onRefresh).toHaveBeenCalledOnce())
-    expect(store.fetcher.load).toHaveBeenCalledOnce()
+    expect(store.fetcher._fetch).toHaveBeenCalledOnce()
 
-    store.fetcher.load.mockRejectedValueOnce(new Error('reload failed'))
+    store.fetcher._fetch.mockRejectedValueOnce(new Error('reload failed'))
     notificationHandlers?.onChange()
     await vi.waitFor(() => expect(onError).toHaveBeenCalledWith(new Error('reload failed')))
     expect(onRefresh).toHaveBeenCalledOnce()
 
     notificationHandlers?.onChange()
     await vi.waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(2))
-    expect(store.fetcher.load).toHaveBeenCalledTimes(3)
+    expect(store.fetcher._fetch).toHaveBeenCalledTimes(3)
     expect(onError).toHaveBeenCalledOnce()
 
     subscription?.close()
@@ -803,7 +886,7 @@ describe('createResourceLogic', () => {
 
   it('coalesces overlapping notifications and performs a follow-up refresh', async () => {
     let notificationHandlers: { onChange: () => void } | undefined
-    const pendingLoads: Array<() => void> = []
+    const pendingFetches: Array<() => void> = []
     const notification = {
       subscribeToUpdates: vi.fn(async (_uri: string, handlers: typeof notificationHandlers) => {
         notificationHandlers = handlers
@@ -812,8 +895,10 @@ describe('createResourceLogic', () => {
     }
     const onRefresh = vi.fn()
     const { resourceLogic, store } = buildResourceLogic({ notification })
-    store.fetcher.load.mockImplementation(() => new Promise(resolve => {
-      pendingLoads.push(() => resolve(undefined))
+    store.fetcher._fetch.mockImplementation(() => new Promise(resolve => {
+      pendingFetches.push(() => resolve(new Response('', {
+        headers: { 'content-type': 'text/turtle' }
+      })))
     }))
     await resourceLogic.subscribeToResource(
       'https://example.com/workspace/doc.ttl',
@@ -821,13 +906,13 @@ describe('createResourceLogic', () => {
     )
 
     notificationHandlers?.onChange()
-    await vi.waitFor(() => expect(store.fetcher.load).toHaveBeenCalledOnce())
+    await vi.waitFor(() => expect(store.fetcher._fetch).toHaveBeenCalledOnce())
     notificationHandlers?.onChange()
-    expect(store.fetcher.load).toHaveBeenCalledOnce()
+    expect(store.fetcher._fetch).toHaveBeenCalledOnce()
 
-    pendingLoads[0]()
-    await vi.waitFor(() => expect(store.fetcher.load).toHaveBeenCalledTimes(2))
-    pendingLoads[1]()
+    pendingFetches[0]()
+    await vi.waitFor(() => expect(store.fetcher._fetch).toHaveBeenCalledTimes(2))
+    pendingFetches[1]()
     await vi.waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(2))
   })
 

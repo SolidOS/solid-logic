@@ -397,6 +397,7 @@ async function subscribeToWebSocketUpdates(
   const connect = () => {
     if (closed) return
     handlers.onStateChange?.(hasConnected ? 'reconnecting' : 'connecting')
+    if (closed) return
     let socketErrorReported = false
     try {
       const currentSocket = new WebSocket(receiveFrom)
