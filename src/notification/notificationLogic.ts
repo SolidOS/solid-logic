@@ -200,8 +200,14 @@ async function fetchDescriptionChannels(
   return readDescriptionChannels(await response.text(), descriptionUrl, contentType)
 }
 
-function hasNotificationMetadata (response: Response): boolean {
-  return Boolean(response.headers.get('link') || response.headers.get(UPDATES_VIA_HEADER))
+function hasNotificationMetadata (response: Response, topic: string): boolean {
+  const linkHeader = response.headers.get('link')
+  return Boolean(
+    response.headers.get(UPDATES_VIA_HEADER) ||
+    findLink(linkHeader, topic, STREAMING_HTTP_RELATION) ||
+    findLink(linkHeader, topic, STORAGE_DESCRIPTION_RELATION) ||
+    findLink(linkHeader, topic, DESCRIBED_BY_RELATION)
+  )
 }
 
 async function fetchTopicMetadata (
@@ -211,7 +217,7 @@ async function fetchTopicMetadata (
   let headFailure: unknown
   try {
     const headResponse = await fetcher.webOperation('HEAD', topic)
-    if (headResponse.ok && hasNotificationMetadata(headResponse)) return headResponse
+    if (headResponse.ok && hasNotificationMetadata(headResponse, topic)) return headResponse
     headFailure = new Error(
       `Notification metadata HEAD request failed: ${headResponse.status} ${headResponse.statusText || ''}`.trim()
     )

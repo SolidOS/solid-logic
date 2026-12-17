@@ -230,11 +230,17 @@ export function createResourceLogic(
                 req: requestOptions.req,
                 resource: requestOptions.resource
               })
+              const linkHeader = response.headers.get('link')
+              if (!resourceDeleted && linkHeader) {
+                store.fetcher.parseLinkHeader(linkHeader, requestOptions.original, requestOptions.req)
+              }
             } catch (error) {
               metadataErrors.push(error)
             }
             try {
-              store.fetcher.doneFetch(requestOptions, response)
+              if (!resourceDeleted) {
+                store.fetcher.doneFetch(requestOptions, response)
+              }
             } catch (error) {
               metadataErrors.push(error)
             }
