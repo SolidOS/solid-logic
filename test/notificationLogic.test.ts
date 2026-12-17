@@ -642,6 +642,53 @@ describe('Notification logic', () => {
     }
   })
 
+  it('requests a refresh after a modern WebSocket reconnect', async () => {
+    vi.useFakeTimers()
+    const originalWebSocket = globalThis.WebSocket
+    const sockets: FakeWebSocket[] = []
+    class FakeWebSocket {
+      onopen: (() => void) | null = null
+      onmessage: ((event: { data: string }) => void) | null = null
+      onerror: (() => void) | null = null
+      onclose: (() => void) | null = null
+      constructor(readonly url: string) { sockets.push(this) }
+      close() {}
+    }
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
+    try {
+      const descriptionUrl = 'https://pod.example/.well-known/solid'
+      const fetcher = createFetcher(
+        `<${descriptionUrl}>; rel="http://www.w3.org/ns/solid/terms#storageDescription"`
+      )
+      fetcher._fetch
+        .mockResolvedValueOnce(new Response(`
+          @prefix notify: <http://www.w3.org/ns/solid/notifications#> .
+          <https://pod.example/.notifications/WebSocketChannel2023/>
+            notify:channelType notify:WebSocketChannel2023 .
+        `, { headers: { 'content-type': 'text/turtle' } }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({
+          receiveFrom: 'wss://pod.example/.notifications/WebSocketChannel2023/abc'
+        }), { headers: { 'content-type': 'application/ld+json' } }))
+      const onChange = vi.fn()
+      const logic = createLogic(fetcher)
+      const subscription = await logic.subscribeToUpdates(topic, {
+        onChange,
+        onError: vi.fn()
+      })
+
+      sockets[0].onopen?.()
+      sockets[0].onclose?.()
+      vi.advanceTimersByTime(1000)
+      sockets[1].onopen?.()
+
+      expect(onChange).toHaveBeenCalledOnce()
+      subscription?.close()
+    } finally {
+      vi.useRealTimers()
+      globalThis.WebSocket = originalWebSocket
+    }
+  })
+
   it('renews an expired modern WebSocket subscription before reconnecting', async () => {
     vi.useFakeTimers()
     const originalWebSocket = globalThis.WebSocket
