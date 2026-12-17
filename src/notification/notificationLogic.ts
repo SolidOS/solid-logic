@@ -446,7 +446,7 @@ async function subscribeToWebSocketUpdates(
 
   const reconnect = async () => {
     if (closed || renewing) return
-    if (!channel.receiveFrom && (renewalRequired || (expiresAt !== undefined && expiresAt <= Date.now()))) {
+    if (!reusableChannel && (renewalRequired || (expiresAt !== undefined && expiresAt <= Date.now()))) {
       renewing = true
       renewalRequired = true
       if (renewalTimer !== undefined) clearTimeout(renewalTimer)

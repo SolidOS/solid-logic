@@ -156,16 +156,14 @@ export function createResourceLogic(
               const key = statementKey(current)
               if (!previousKeys.has(key)) {
                 pending.localAdditions.set(key, current)
+                pending.localDeletions.delete(key)
               }
             })
             previousStatements.forEach(previous => {
               const key = statementKey(previous)
               if (!currentKeys.has(key)) {
-                if (!initialKeys.has(key)) {
-                  pending.localAdditions.delete(key)
-                } else {
-                  pending.localDeletions.set(key, previous)
-                }
+                pending.localAdditions.delete(key)
+                pending.localDeletions.set(key, previous)
               }
             })
             const mergedStatements = new Map<string, Statement>()
