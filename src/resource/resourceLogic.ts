@@ -72,31 +72,36 @@ export function createResourceLogic(
       const refreshedStatements = refreshedGraph.statementsMatching(
         undefined, undefined, undefined, document
       )
+      const statementKey = (statement: Statement) => JSON.stringify(
+        [statement.subject, statement.predicate, statement.object, statement.graph]
+          .map(term => [term.termType, term.toCanonical()])
+      )
       const currentStatements: Statement[] = store.statementsMatching(
         undefined, undefined, undefined, document
       ).slice()
-      const locallyAdded = currentStatements.filter(current =>
-        !previousStatements.some(previous => previous.equals(current))
-      )
-      const locallyRemoved = previousStatements.filter(previous =>
-        !currentStatements.some(current => current.equals(previous))
-      )
-      const mergedStatements = refreshedStatements.filter(refreshed =>
-        !locallyRemoved.some(removed => removed.equals(refreshed))
-      )
-      locallyAdded.forEach(local => {
-        if (!mergedStatements.some(statement => statement.equals(local))) {
-          mergedStatements.push(local)
+      const previousKeys = new Set(previousStatements.map(statementKey))
+      const currentKeys = new Set(currentStatements.map(statementKey))
+      const mergedStatements = new Map<string, Statement>()
+      refreshedStatements.forEach(refreshed => {
+        const key = statementKey(refreshed)
+        if (!previousKeys.has(key) || currentKeys.has(key)) {
+          mergedStatements.set(key, refreshed)
+        }
+      })
+      currentStatements.forEach(current => {
+        const key = statementKey(current)
+        if (!previousKeys.has(key) && !mergedStatements.has(key)) {
+          mergedStatements.set(key, current)
         }
       })
 
       currentStatements.forEach(current => {
-        if (!mergedStatements.some(statement => statement.equals(current))) {
+        if (!mergedStatements.has(statementKey(current))) {
           store.removeStatement(current)
         }
       })
-      mergedStatements.forEach(statement => {
-        if (!currentStatements.some(current => current.equals(statement))) {
+      mergedStatements.forEach((statement, key) => {
+        if (!currentKeys.has(key)) {
           store.add(statement.subject, statement.predicate, statement.object, statement.graph)
         }
       })
