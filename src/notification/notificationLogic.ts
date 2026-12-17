@@ -495,9 +495,11 @@ async function subscribeToWebSocketUpdates(
       socket = currentSocket
       currentSocket.onopen = () => {
         if (closed || socket !== currentSocket) return
+        const wasConnected = hasConnected
         handlers.onStateChange?.('connected')
         hasConnected = true
         retryDelay = 1000
+        if (wasConnected) handlers.onChange()
       }
       currentSocket.onmessage = event => {
         if (!closed && socket === currentSocket && typeof event.data === 'string') {
@@ -588,10 +590,12 @@ async function subscribeToUpdatesVia(
 
       currentSocket.onopen = () => {
         if (closed || socket !== currentSocket) return
+        const wasConnected = hasConnected
         currentSocket.send(`sub ${topic}`)
         handlers.onStateChange?.('connected')
         hasConnected = true
         retryDelay = 1500
+        if (wasConnected) handlers.onChange()
       }
 
       currentSocket.onmessage = event => {
