@@ -21,6 +21,8 @@ type PendingRefresh = {
   action: () => void
   changes: ResourceRefreshChanges
   initialStatements?: StatementType[]
+  localAdditions: Map<string, StatementType>
+  localDeletions: Map<string, StatementType>
   dirty: boolean
   refreshing: boolean
   scheduled: boolean
@@ -147,16 +149,39 @@ export function createResourceLogic(
             ).slice()
             const previousKeys = new Set(previousStatements.map(statementKey))
             const currentKeys = new Set(currentStatements.map(statementKey))
+            const initialKeys = new Set(
+              (pending.initialStatements ?? []).map(statementKey)
+            )
+            currentStatements.forEach(current => {
+              const key = statementKey(current)
+              if (!previousKeys.has(key)) {
+                pending.localAdditions.set(key, current)
+              }
+            })
+            previousStatements.forEach(previous => {
+              const key = statementKey(previous)
+              if (!currentKeys.has(key)) {
+                if (!initialKeys.has(key)) {
+                  pending.localAdditions.delete(key)
+                } else {
+                  pending.localDeletions.set(key, previous)
+                }
+              }
+            })
             const mergedStatements = new Map<string, Statement>()
             reconciledStatements.forEach(refreshed => {
               const key = statementKey(refreshed)
-              if (!previousKeys.has(key) || currentKeys.has(key)) {
+              if (!pending.localDeletions.has(key)) {
                 mergedStatements.set(key, refreshed)
               }
             })
             currentStatements.forEach(current => {
               const key = statementKey(current)
-              if (!previousKeys.has(key) && !mergedStatements.has(key)) {
+              if (
+                pending.localAdditions.has(key) &&
+                !pending.localDeletions.has(key) &&
+                !mergedStatements.has(key)
+              ) {
                 mergedStatements.set(key, current)
               }
             })
@@ -253,9 +278,6 @@ export function createResourceLogic(
             const finalStatements: StatementType[] = store.statementsMatching(
               undefined, undefined, undefined, document
             )
-            const initialKeys = new Set(
-              (pending.initialStatements ?? []).map(statementKey)
-            )
             const finalKeys = new Set(finalStatements.map(statementKey))
             resolve({
               added: finalStatements.filter(statement => !initialKeys.has(statementKey(statement))),
@@ -320,6 +342,8 @@ export function createResourceLogic(
           action: () => runRefresh(documentUri, newPending),
           changes: { added: [], removed: [], deleted: false },
           initialStatements: undefined,
+          localAdditions: new Map(),
+          localDeletions: new Map(),
           dirty: false,
           refreshing: false,
           scheduled: false,

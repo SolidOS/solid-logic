@@ -6,6 +6,7 @@ const document = sym('https://example.com/doc.ttl')
 const childPredicate = sym('https://example.com/child')
 const namePredicate = sym('https://example.com/name')
 const nextPredicate = sym('https://example.com/next')
+const remotePredicate = sym('https://example.com/remote')
 
 describe('reconcileBlankNodes', () => {
   it('maps a blank node when its literal value changes', () => {
@@ -41,6 +42,47 @@ describe('reconcileBlankNodes', () => {
 
     expect(() => reconcileBlankNodes(previous, refreshed, previous))
       .toThrow('could not safely reconcile blank nodes')
+  })
+
+  it('uses a unique named-subject anchor when the blank-node shape changes', () => {
+    const previousChild = new BlankNode()
+    const refreshedChild = new BlankNode()
+    const previous = [
+      st(document, childPredicate, previousChild, document),
+      st(previousChild, namePredicate, literal('local edit'), document)
+    ]
+    const refreshed = [
+      st(document, childPredicate, refreshedChild, document),
+      st(refreshedChild, namePredicate, literal('remote value'), document),
+      st(refreshedChild, remotePredicate, literal('new property'), document)
+    ]
+
+    expect(reconcileBlankNodes(previous, refreshed, previous).get(refreshedChild.value))
+      .toBe(previousChild)
+  })
+
+  it('resolves exact matches before ambiguous shape matches', () => {
+    const previousAlice = new BlankNode()
+    const previousBob = new BlankNode()
+    const refreshedAlice = new BlankNode()
+    const refreshedBob = new BlankNode()
+    const previous = [
+      st(document, childPredicate, previousAlice, document),
+      st(document, childPredicate, previousBob, document),
+      st(previousAlice, namePredicate, literal('Alice'), document),
+      st(previousBob, namePredicate, literal('Bob'), document)
+    ]
+    const refreshed = [
+      st(document, childPredicate, refreshedAlice, document),
+      st(refreshedAlice, namePredicate, literal('Alicia'), document),
+      st(document, childPredicate, refreshedBob, document),
+      st(refreshedBob, namePredicate, literal('Bob'), document)
+    ]
+
+    const mappings = reconcileBlankNodes(previous, refreshed, previous)
+
+    expect(mappings.get(refreshedBob.value)).toBe(previousBob)
+    expect(mappings.get(refreshedAlice.value)).toBe(previousAlice)
   })
 
   it('documents the heuristic for a structurally identical replacement', () => {

@@ -138,19 +138,30 @@ export function reconcileBlankNodes (
   let mappingsAdded = true
   while (mappingsAdded) {
     mappingsAdded = false
-    refreshedBlankNodes.forEach(blankNode => {
-      if (blankNodeMappings.has(blankNode.value)) return
-      const signatureMatches = previousBySignature
-        .get(blankNodeSignature(refreshedStatementIndex, blankNode, true)) ?? []
-      const matches = signatureMatches.filter(match => !mappedPreviousBlankNodes.has(match.value))
-      if (matches.length > 1) throw reconciliationError()
-      if (matches.length === 1) {
-        blankNodeMappings.set(blankNode.value, matches[0])
-        mappedPreviousBlankNodes.add(matches[0].value)
-        mappingsAdded = true
-        return
+    const ambiguousNodes = new Set<string>()
+    const mapExactMatches = () => {
+      let exactMappingsAdded = true
+      while (exactMappingsAdded) {
+        exactMappingsAdded = false
+        refreshedBlankNodes.forEach(blankNode => {
+          if (blankNodeMappings.has(blankNode.value)) return
+          const signatureMatches = previousBySignature
+            .get(blankNodeSignature(refreshedStatementIndex, blankNode, true)) ?? []
+          const matches = signatureMatches.filter(match => !mappedPreviousBlankNodes.has(match.value))
+          if (matches.length > 1) {
+            ambiguousNodes.add(blankNode.value)
+          } else if (matches.length === 1) {
+            blankNodeMappings.set(blankNode.value, matches[0])
+            mappedPreviousBlankNodes.add(matches[0].value)
+            exactMappingsAdded = true
+            mappingsAdded = true
+          }
+        })
       }
+    }
+    mapExactMatches()
 
+    const findAnchoredMatches = (blankNode: BlankNode) => {
       const anchoredMatches = new Map<string, BlankNode>()
       refreshedStatements.forEach(statement => {
         const subjectMapping = statement.subject.termType === 'BlankNode'
@@ -163,6 +174,21 @@ export function reconcileBlankNodes (
             .filter(previous =>
               previous.subject.termType === 'BlankNode' &&
               previous.subject.value === subjectMapping.value &&
+              JSON.stringify(termKey(previous.predicate)) === JSON.stringify(termKey(statement.predicate)) &&
+              previous.object.termType === 'BlankNode'
+            )
+            .forEach(previous => {
+              const candidate = previous.object as BlankNode
+              if (!mappedPreviousBlankNodes.has(candidate.value)) {
+                anchoredMatches.set(candidate.value, candidate)
+              }
+            })
+        }
+        if (statement.subject.termType === 'NamedNode' && objectIsTarget) {
+          liveStatements
+            .filter(previous =>
+              previous.subject.termType === 'NamedNode' &&
+              JSON.stringify(termKey(previous.subject)) === JSON.stringify(termKey(statement.subject)) &&
               JSON.stringify(termKey(previous.predicate)) === JSON.stringify(termKey(statement.predicate)) &&
               previous.object.termType === 'BlankNode'
             )
@@ -193,26 +219,57 @@ export function reconcileBlankNodes (
               }
             })
         }
+        if (statement.object.termType === 'NamedNode' && subjectIsTarget) {
+          liveStatements
+            .filter(previous =>
+              previous.object.termType === 'NamedNode' &&
+              JSON.stringify(termKey(previous.object)) === JSON.stringify(termKey(statement.object)) &&
+              JSON.stringify(termKey(previous.predicate)) === JSON.stringify(termKey(statement.predicate)) &&
+              previous.subject.termType === 'BlankNode'
+            )
+            .forEach(previous => {
+              const candidate = previous.subject as BlankNode
+              if (!mappedPreviousBlankNodes.has(candidate.value)) {
+                anchoredMatches.set(candidate.value, candidate)
+              }
+            })
+        }
       })
-      if (anchoredMatches.size > 1) throw reconciliationError()
-      if (anchoredMatches.size === 1) {
-        const match = [...anchoredMatches.values()][0]
-        blankNodeMappings.set(blankNode.value, match)
-        mappedPreviousBlankNodes.add(match.value)
-        mappingsAdded = true
-        return
-      }
+      return [...anchoredMatches.values()]
+    }
 
+    let anchoredMappingsAdded = true
+    while (anchoredMappingsAdded) {
+      anchoredMappingsAdded = false
+      refreshedBlankNodes.forEach(blankNode => {
+        if (blankNodeMappings.has(blankNode.value)) return
+        const anchoredMatches = findAnchoredMatches(blankNode)
+        if (anchoredMatches.length > 1) {
+            ambiguousNodes.add(blankNode.value)
+        } else if (anchoredMatches.length === 1) {
+            const match = anchoredMatches[0]
+            blankNodeMappings.set(blankNode.value, match)
+            mappedPreviousBlankNodes.add(match.value)
+            anchoredMappingsAdded = true
+            mappingsAdded = true
+        }
+      })
+    }
+
+    refreshedBlankNodes.forEach(blankNode => {
+      if (blankNodeMappings.has(blankNode.value)) return
       const shapeMatches = (previousByShape
         .get(blankNodeSignature(refreshedStatementIndex, blankNode, false)) ?? [])
         .filter(match => !mappedPreviousBlankNodes.has(match.value))
-      if (shapeMatches.length > 1) throw reconciliationError()
-      if (shapeMatches.length === 1) {
+      if (shapeMatches.length > 1) {
+        ambiguousNodes.add(blankNode.value)
+      } else if (shapeMatches.length === 1) {
         blankNodeMappings.set(blankNode.value, shapeMatches[0])
         mappedPreviousBlankNodes.add(shapeMatches[0].value)
         mappingsAdded = true
       }
     })
+    if (!mappingsAdded && ambiguousNodes.size > 0) throw reconciliationError()
   }
   return blankNodeMappings
 }
