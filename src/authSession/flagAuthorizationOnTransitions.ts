@@ -27,6 +27,7 @@
 
 import * as debug from '../util/debug'
 import { subscribeIdentity, type SessionLike } from './identityState'
+import { invalidateStoreGeneration } from '../logic/storeGeneration'
 
 export type TransitionStore = {
   updater?: { flagAuthorizationMetadata?: () => void }
@@ -77,6 +78,7 @@ export function flagAuthorizationOnSessionTransitions (
     // under the previous identity is suspect from here on.
     state.generation += 1
     state.invalidationFailed = !invalidate(store)
+    invalidateStoreGeneration(store)
   }
   const subscription = subscribeIdentity(session, { onTransition })
   return () => subscription.unsubscribe()

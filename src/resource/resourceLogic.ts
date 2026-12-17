@@ -1,26 +1,43 @@
-import { graph, NamedNode, parse, sym, Util, type Statement } from 'rdflib'
+import { graph, NamedNode, parse, Statement, sym, Util, type Literal, type Statement as StatementType } from 'rdflib'
 import { ACL_LINK } from '../acl/aclLogic'
 import { ns } from '../util/ns'
 import { assertSuccessfulHttpResponse, isMissingError } from './resourceHttp'
 import { readWacAccessInfo } from './resourceMetadata'
 import { hasProtectedResourcePath, isProtectedResource as isProtectedResourcePolicy } from './protectedResource'
-import { ResourceUploadError, type ResourceAccess, type ResourceAccessWithDelete, type ResourceContent, type ResourceDeleteOptions, type ResourceLogic, type ResourceMetadata, type ResourceMetadataWithDelete, type ResourceSubscriptionHandlers, type ResourceUploadResult, type TypeIndexLogic } from '../types'
+import { reconcileBlankNodes } from './blankNodeReconciliation'
+import { ResourceUploadError, type ResourceAccess, type ResourceAccessWithDelete, type ResourceContent, type ResourceDeleteOptions, type ResourceLogic, type ResourceMetadata, type ResourceMetadataError, type ResourceMetadataWithDelete, type ResourceRefreshChanges, type ResourceSubscriptionHandlers, type ResourceUploadResult, type TypeIndexLogic } from '../types'
 import type { AclLogic } from '../types'
 import * as mime from 'mime-types'
 import { error as logError, log, warn } from '../util/debug'
 import type { NotificationLogic } from '../notification/notificationLogic'
+import { getStoreGeneration } from '../logic/storeGeneration'
 
 type RefreshWaiter = {
-  resolve: () => void
+  resolve: (changes: ResourceRefreshChanges) => void
   reject: (error: Error) => void
 }
 
 type PendingRefresh = {
   action: () => void
+  changes: ResourceRefreshChanges
+  initialStatements?: StatementType[]
   dirty: boolean
   refreshing: boolean
   scheduled: boolean
   waiters: RefreshWaiter[]
+}
+
+type RefreshSubscriber = {
+  onRefresh: (changes: ResourceRefreshChanges) => void
+  onError: (error: Error) => void
+  isClosed: () => boolean
+}
+
+type NotificationRefresh = {
+  subscribers: Set<RefreshSubscriber>
+  requested: Set<RefreshSubscriber>
+  refreshing: boolean
+  scheduled: boolean
 }
 
 export function createResourceLogic(
@@ -28,84 +45,235 @@ export function createResourceLogic(
   aclLogic: AclLogic,
   containerLogic,
   typeIndexLogic: TypeIndexLogic,
-  notification: NotificationLogic
+  notification?: NotificationLogic
 ): ResourceLogic {
   const pendingRefreshes = new Map<string, PendingRefresh>()
+  const notificationRefreshes = new Map<string, NotificationRefresh>()
 
   function finishRefresh(uri: string, pending: PendingRefresh, error?: Error) {
     pendingRefreshes.delete(uri)
+    pending.refreshing = false
+    pending.scheduled = false
     pending.waiters.forEach(waiter => {
       if (error) waiter.reject(error)
-      else waiter.resolve()
+      else waiter.resolve(pending.changes)
     })
   }
 
   function runRefresh(uri: string, pending: PendingRefresh) {
     pending.scheduled = false
     pending.refreshing = true
+    pending.dirty = false
+    const generation = getStoreGeneration(store)
     const document = sym(uri).doc()
     Promise.resolve().then(async () => {
-      pending.dirty = false
-      const previousStatements: Statement[] = store.statementsMatching(
+      const previousStatements: StatementType[] = store.statementsMatching(
         undefined, undefined, undefined, document
       ).slice()
+      if (!pending.initialStatements) {
+        pending.initialStatements = previousStatements
+      }
       const requestOptions = store.fetcher.initFetchOptions(document.uri, {
         force: true,
         noMeta: true,
         clearPreviousData: false
       })
+      // Use the raw fetch so the response can be staged and parsed before
+      // replacing the document; Fetcher's higher-level operation consumes
+      // the body and cannot preserve this refresh's failure-safe commit.
       const response = await store.fetcher._fetch(
         requestOptions.actualProxyURI ?? document.uri,
         requestOptions
       )
-      assertSuccessfulHttpResponse(response, 'GET')
-      const responseText = await response.text()
       const refreshedGraph = graph()
-      const contentType = response.headers.get('content-type')?.split(';')[0] || 'text/turtle'
-      await new Promise<void>((resolve, reject) => {
-        parse(responseText, refreshedGraph, document.uri, contentType, error => {
-          if (error) reject(error)
-          else resolve()
+      const resourceDeleted = response.status === 404 || response.status === 410
+      if (!resourceDeleted) {
+        assertSuccessfulHttpResponse(response, 'GET')
+        const responseText = await response.text()
+        const contentType = response.headers.get('content-type')?.split(';')[0] || 'text/turtle'
+        await new Promise<void>((resolve, reject) => {
+          parse(responseText, refreshedGraph, document.uri, contentType, error => {
+            if (error) reject(error)
+            else resolve()
+          })
         })
-      })
+      }
 
-      const refreshedStatements = refreshedGraph.statementsMatching(
+      const refreshedStatements: StatementType[] = refreshedGraph.statementsMatching(
         undefined, undefined, undefined, document
       )
-      const statementKey = (statement: Statement) => JSON.stringify(
+      const termKey = (term: { termType: string, value: string }) => {
+        if (term.termType === 'Literal') {
+          const literal = term as Literal
+          return [
+            literal.termType,
+            literal.value,
+            literal.language,
+            literal.datatype.value
+          ]
+        }
+        return [term.termType, term.value]
+      }
+      const statementKey = (statement: StatementType) => JSON.stringify(
         [statement.subject, statement.predicate, statement.object, statement.graph]
-          .map(term => [term.termType, term.toCanonical()])
+          .map(termKey)
       )
-      const currentStatements: Statement[] = store.statementsMatching(
+      const liveStatements: StatementType[] = store.statementsMatching(
         undefined, undefined, undefined, document
-      ).slice()
-      const previousKeys = new Set(previousStatements.map(statementKey))
-      const currentKeys = new Set(currentStatements.map(statementKey))
-      const mergedStatements = new Map<string, Statement>()
-      refreshedStatements.forEach(refreshed => {
-        const key = statementKey(refreshed)
-        if (!previousKeys.has(key) || currentKeys.has(key)) {
-          mergedStatements.set(key, refreshed)
-        }
-      })
-      currentStatements.forEach(current => {
-        const key = statementKey(current)
-        if (!previousKeys.has(key) && !mergedStatements.has(key)) {
-          mergedStatements.set(key, current)
-        }
-      })
+      )
+      const blankNodeMappings = reconcileBlankNodes(
+        previousStatements,
+        refreshedStatements,
+        liveStatements
+      )
+      const remapTerm = <T extends { termType: string, value: string }>(term: T): T => {
+        if (term.termType !== 'BlankNode') return term
+        return (blankNodeMappings.get(term.value) ?? term) as T
+      }
+      const reconciledStatements = refreshedStatements.map(statement => new Statement(
+        remapTerm(statement.subject),
+        remapTerm(statement.predicate),
+        remapTerm(statement.object),
+        remapTerm(statement.graph)
+      ))
+      const changes = await new Promise<ResourceRefreshChanges>((resolve, reject) => {
+        const commit = () => {
+          try {
+            if (generation !== getStoreGeneration(store)) {
+              throw new Error('Resource refresh invalidated by an identity or store reset')
+            }
+            const currentStatements: Statement[] = store.statementsMatching(
+              undefined, undefined, undefined, document
+            ).slice()
+            const previousKeys = new Set(previousStatements.map(statementKey))
+            const currentKeys = new Set(currentStatements.map(statementKey))
+            const mergedStatements = new Map<string, Statement>()
+            reconciledStatements.forEach(refreshed => {
+              const key = statementKey(refreshed)
+              if (!previousKeys.has(key) || currentKeys.has(key)) {
+                mergedStatements.set(key, refreshed)
+              }
+            })
+            currentStatements.forEach(current => {
+              const key = statementKey(current)
+              if (!previousKeys.has(key) && !mergedStatements.has(key)) {
+                mergedStatements.set(key, current)
+              }
+            })
 
-      currentStatements.forEach(current => {
-        if (!mergedStatements.has(statementKey(current))) {
-          store.removeStatement(current)
+            const statementsToRemove = currentStatements.filter(current =>
+              !mergedStatements.has(statementKey(current))
+            )
+            const statementsToAdd = [...mergedStatements.entries()]
+              .filter(([key]) => !currentKeys.has(key))
+              .map(([, statement]) => statement)
+            try {
+              statementsToRemove.forEach(current => store.removeStatement(current))
+              statementsToAdd.forEach(statement => {
+                store.add(statement.subject, statement.predicate, statement.object, statement.graph)
+              })
+            } catch (cause) {
+              const rollbackErrors: unknown[] = []
+              statementsToAdd.forEach(statement => {
+                try {
+                  if (store.holds(
+                    statement.subject,
+                    statement.predicate,
+                    statement.object,
+                    statement.graph
+                  )) {
+                    store.removeStatement(statement)
+                  }
+                } catch (error) {
+                  rollbackErrors.push(error)
+                }
+              })
+              statementsToRemove.forEach(statement => {
+                try {
+                  store.add(statement.subject, statement.predicate, statement.object, statement.graph)
+                } catch (error) {
+                  rollbackErrors.push(error)
+                }
+              })
+              if (rollbackErrors.length > 0) {
+                const rollbackError = rollbackErrors
+                  .map(error => String(error))
+                  .join('; ')
+                throw new Error(
+                  `Resource refresh commit failed (${String(cause)}) and rollback failed: ${rollbackError}`
+                )
+              }
+              throw cause
+            }
+
+            // RDF is committed independently; Fetcher metadata is best effort so
+            // a metadata failure does not report a successful RDF refresh as failed.
+            const metadataErrors: unknown[] = []
+            try {
+              store.removeMetadata(document)
+            } catch (error) {
+              metadataErrors.push(error)
+            }
+            try {
+              store.fetcher.invalidateCache(document.uri)
+            } catch (error) {
+              metadataErrors.push(error)
+            }
+            try {
+              store.fetcher.saveRequestMetadata(document.uri, requestOptions)
+            } catch (error) {
+              metadataErrors.push(error)
+            }
+            try {
+              store.fetcher.saveResponseMetadata(response, {
+                ...requestOptions,
+                req: requestOptions.req,
+                resource: requestOptions.resource
+              })
+            } catch (error) {
+              metadataErrors.push(error)
+            }
+            try {
+              store.fetcher.doneFetch(requestOptions, response)
+            } catch (error) {
+              metadataErrors.push(error)
+            }
+            if (metadataErrors.length > 0) {
+              logError(
+                `Resource refresh metadata update failed for ${document.uri}`,
+                new Error(metadataErrors.map(error => String(error)).join('; '))
+              )
+            }
+            const finalStatements: StatementType[] = store.statementsMatching(
+              undefined, undefined, undefined, document
+            )
+            const initialKeys = new Set(
+              (pending.initialStatements ?? []).map(statementKey)
+            )
+            const finalKeys = new Set(finalStatements.map(statementKey))
+            resolve({
+              added: finalStatements.filter(statement => !initialKeys.has(statementKey(statement))),
+              removed: (pending.initialStatements ?? []).filter(statement => !finalKeys.has(statementKey(statement))),
+              deleted: resourceDeleted
+            })
+          } catch (error) {
+            reject(error)
+          }
+        }
+
+        try {
+          if (store.updater?.requestDownstreamAction) {
+            store.updater.requestDownstreamAction(document, commit)
+          } else {
+            commit()
+          }
+        } catch (error) {
+          reject(error)
         }
       })
-      mergedStatements.forEach((statement, key) => {
-        if (!currentKeys.has(key)) {
-          store.add(statement.subject, statement.predicate, statement.object, statement.graph)
-        }
-      })
-    }).then(() => {
+      return changes
+    }).then((changes) => {
+      pending.changes = changes
       pending.refreshing = false
       if (pending.dirty) {
         scheduleRefresh(uri, pending)
@@ -137,13 +305,15 @@ export function createResourceLogic(
     }
   }
 
-  function refreshResource(uri: string): Promise<void> {
+  function refreshResource(uri: string): Promise<ResourceRefreshChanges> {
     const documentUri = sym(uri).doc().uri
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<ResourceRefreshChanges>((resolve, reject) => {
       let pending = pendingRefreshes.get(documentUri)
       if (!pending) {
         const newPending: PendingRefresh = {
           action: () => runRefresh(documentUri, newPending),
+          changes: { added: [], removed: [], deleted: false },
+          initialStatements: undefined,
           dirty: false,
           refreshing: false,
           scheduled: false,
@@ -158,80 +328,149 @@ export function createResourceLogic(
     })
   }
 
+  const scheduleNotificationRefresh = (documentUri: string) => {
+    const state = notificationRefreshes.get(documentUri)
+    if (!state || state.refreshing || state.scheduled || state.requested.size === 0) return
+    state.scheduled = true
+    queueMicrotask(() => {
+      state.scheduled = false
+      if (state.refreshing || state.requested.size === 0) {
+        if (state.subscribers.size === 0) notificationRefreshes.delete(documentUri)
+        return
+      }
+      const requested = [...state.requested]
+      state.requested.clear()
+      state.refreshing = true
+      void refreshResource(documentUri).then(changes => {
+        requested.forEach(subscriber => {
+          if (subscriber.isClosed()) return
+          try {
+            subscriber.onRefresh(changes)
+          } catch (error) {
+            logError(
+              `Resource refresh callback failed for ${documentUri}`,
+              error instanceof Error ? error : new Error(String(error))
+            )
+          }
+        })
+      }, cause => {
+        const refreshError = cause instanceof Error ? cause : new Error(String(cause))
+        requested.forEach(subscriber => {
+          if (subscriber.isClosed()) return
+          try {
+            subscriber.onError(refreshError)
+          } catch (error) {
+            logError(
+              `Resource refresh error callback failed for ${documentUri}`,
+              error instanceof Error ? error : new Error(String(error))
+            )
+          }
+        })
+      }).finally(() => {
+        state.refreshing = false
+        if (state.requested.size > 0) {
+          scheduleNotificationRefresh(documentUri)
+        } else if (state.subscribers.size === 0) {
+          notificationRefreshes.delete(documentUri)
+        }
+      })
+    })
+  }
+
+  const requestNotificationRefresh = (
+    documentUri: string,
+    subscriber: RefreshSubscriber
+  ) => {
+    const state = notificationRefreshes.get(documentUri)
+    if (!state) return
+    state.requested.add(subscriber)
+    scheduleNotificationRefresh(documentUri)
+  }
+
   async function subscribeToResource(
     uri: string,
     handlers: ResourceSubscriptionHandlers = {}
   ) {
+    if (!notification) {
+      throw new Error('Resource subscriptions require notification support')
+    }
     const documentUri = sym(uri).doc().uri
     let closed = false
-    let refreshing = false
-    let refreshPending = false
-    let refreshScheduled = false
     let notificationSubscription: Awaited<ReturnType<NotificationLogic['subscribeToUpdates']>> = null
-    const close = () => {
-      if (closed) return
-      closed = true
-      refreshPending = false
-      handlers.signal?.removeEventListener('abort', close)
-      notificationSubscription?.close()
+    const safelyCallHandler = (callback: () => void, message: string) => {
+      try {
+        callback()
+      } catch (error) {
+        logError(
+          message,
+          error instanceof Error ? error : new Error(String(error))
+        )
+      }
     }
-
-    if (handlers.signal?.aborted) return null
-    handlers.signal?.addEventListener('abort', close, { once: true })
-
     const reportError = (cause: unknown) => {
       if (closed) return
       const refreshError = cause instanceof Error ? cause : new Error(String(cause))
       if (handlers.onError) {
-        handlers.onError(refreshError)
+        safelyCallHandler(
+          () => handlers.onError?.(refreshError),
+          `Resource subscription error handler failed for ${documentUri}`
+        )
       } else {
         logError(`Resource subscription failed for ${documentUri}`, refreshError)
       }
     }
-
-    const processRefreshes = async () => {
-      if (refreshing || closed) return
-      refreshing = true
-      try {
-        while (refreshPending && !closed) {
-          refreshPending = false
-          try {
-            await refreshResource(documentUri)
-            if (!closed) handlers.onRefresh?.()
-          } catch (cause) {
-            reportError(cause)
-          }
-        }
-      } finally {
-        refreshing = false
-        if (refreshPending && !closed) scheduleRefreshProcessing()
+    const subscriber: RefreshSubscriber = {
+      onRefresh: changes => {
+        safelyCallHandler(
+          () => handlers.onRefresh?.(changes),
+          `Resource subscription refresh handler failed for ${documentUri}`
+        )
+      },
+      onError: cause => reportError(cause),
+      isClosed: () => closed
+    }
+    if (handlers.signal?.aborted) return null
+    notificationRefreshes.set(
+      documentUri,
+      notificationRefreshes.get(documentUri) ?? {
+        subscribers: new Set(),
+        requested: new Set(),
+        refreshing: false,
+        scheduled: false
       }
+    )
+    notificationRefreshes.get(documentUri)?.subscribers.add(subscriber)
+    const close = () => {
+      if (closed) return
+      closed = true
+      const state = notificationRefreshes.get(documentUri)
+      state?.subscribers.delete(subscriber)
+      state?.requested.delete(subscriber)
+      if (state && state.subscribers.size === 0 && !state.refreshing && !state.scheduled) {
+        notificationRefreshes.delete(documentUri)
+      }
+      handlers.signal?.removeEventListener('abort', close)
+      notificationSubscription?.close()
     }
 
-    const scheduleRefreshProcessing = () => {
-      if (refreshing || refreshScheduled || closed) return
-      refreshScheduled = true
-      queueMicrotask(() => {
-        refreshScheduled = false
-        if (!closed) void processRefreshes()
-      })
-    }
+    handlers.signal?.addEventListener('abort', close, { once: true })
 
     try {
       notificationSubscription = await notification.subscribeToUpdates(documentUri, {
         onChange: () => {
           if (closed) return
-          refreshPending = true
-          scheduleRefreshProcessing()
+          requestNotificationRefresh(documentUri, subscriber)
         },
         onError: reportError,
         onStateChange: state => {
           if (closed) return
           if (state === 'connected') {
-            refreshPending = true
-            scheduleRefreshProcessing()
+            requestNotificationRefresh(documentUri, subscriber)
           }
-          handlers.onStateChange?.(state)
+          safelyCallHandler(
+            () => handlers.onStateChange?.(state),
+            `Resource subscription state handler failed for ${documentUri}`
+          )
         }
       })
     } catch (cause) {
@@ -431,21 +670,29 @@ export function createResourceLogic(
     let isPublicKnown = false
     let eTag: string | undefined
     let modified: string | undefined
+    const contentTypeHeader = response.headers?.get('content-type')
+    const wacAllowHeader = response.headers?.get('wac-allow')
+    const eTagHeader = response.headers?.get('etag')
 
     if (response.headers) {
-      const contentTypeHeader = response.headers.get('content-type')
       contentType = contentTypeHeader?.split(';')[0] ?? undefined
 
-      const accessFlags = readWacAccessInfo(response.headers.get('wac-allow'))
+      const accessFlags = readWacAccessInfo(wacAllowHeader)
       canEdit = accessFlags.canEdit
       canManageAccess = accessFlags.canManageAccess
       isPublic = accessFlags.isPublic
       isPublicKnown = accessFlags.isPublicKnown
-      eTag = response.headers.get('etag') ?? undefined
-      modified = store.anyValue(subject as any, ns.dct('modified')) || store.anyValue(subject as any, ns.dc('modified')) || undefined
+      eTag = eTagHeader ?? undefined
+      modified = response.headers.get('last-modified') ||
+        store.anyValue(subject as any, ns.dct('modified')) ||
+        store.anyValue(subject as any, ns.dc('modified')) ||
+        undefined
     }
 
-    if ((!response.headers || !response.headers.get('content-type')) && (!response.headers || !response.headers.get('wac-allow') || !response.headers.get('etag'))) {
+    const needsContentType = contentType === undefined
+    const needsWacAllow = wacAllowHeader === null
+    const needsETag = eTagHeader === null
+    if (needsContentType || needsWacAllow || needsETag) {
       const reqs = store.each(
         null,
         store.sym('http://www.w3.org/2007/ont/link#requestedURI'),
@@ -463,16 +710,22 @@ export function createResourceLogic(
           }
           const wacAllow = (store.anyValue(responseNode as any, ns.httph('wac-allow')) as string | undefined) ||
             (store.anyValue(responseNode as any, ns.httph('WAC-Allow')) as string | undefined)
-          const accessFlags = readWacAccessInfo(wacAllow)
-          canEdit = canEdit || accessFlags.canEdit
-          canManageAccess = canManageAccess || accessFlags.canManageAccess
-          isPublic = isPublic || accessFlags.isPublic
-          isPublicKnown = isPublicKnown || accessFlags.isPublicKnown
+          if (wacAllowHeader === null) {
+            const accessFlags = readWacAccessInfo(wacAllow)
+            canEdit = accessFlags.canEdit
+            canManageAccess = accessFlags.canManageAccess
+            isPublic = accessFlags.isPublic
+            isPublicKnown = accessFlags.isPublicKnown
+          }
           const responseETag = store.anyValue(responseNode as any, ns.httph('etag')) || undefined
           if (eTag === undefined) {
             eTag = responseETag
           }
-          modified = store.anyValue(subject as any, ns.dct('modified')) || store.anyValue(subject as any, ns.dc('modified')) || undefined
+          if (!modified) {
+            modified = store.anyValue(subject as any, ns.dct('modified')) ||
+              store.anyValue(subject as any, ns.dc('modified')) ||
+              undefined
+          }
         }
       })
     }
@@ -506,8 +759,12 @@ export function createResourceLogic(
     const typedStorageRoots = store.each(null, ns.rdf('type'), ns.space('Storage'))
     const configuredStorageRoots = store.statementsMatching(null, ns.space('storage'), null, null)
       .map(statement => statement.object)
-    return [...typedStorageRoots, ...configuredStorageRoots]
-      .filter(node => node.termType === 'NamedNode') as NamedNode[]
+    const roots = new Map<string, NamedNode>()
+    const allRoots = [...typedStorageRoots, ...configuredStorageRoots]
+    allRoots
+      .filter(node => node.termType === 'NamedNode')
+      .forEach(node => roots.set(node.value, node as NamedNode))
+    return [...roots.values()]
   }
 
   async function isProtectedResource(resource: string | NamedNode): Promise<boolean> {
@@ -572,6 +829,8 @@ export function createResourceLogic(
       const response = await store.fetcher.webOperation('GET', subject.uri)
       assertSuccessfulHttpResponse(response, 'GET')
 
+      // rdflib's webOperation stores the consumed response body on its
+      // non-standard responseText property.
       const content = (response as Response & { responseText?: string }).responseText
       if (content === undefined) {
         throw new Error('No text in response object')
@@ -593,13 +852,41 @@ export function createResourceLogic(
 
     try {
       resourceMetadata = await fetchHeadMetadata(subject)
-    } catch (_error) {
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const responseStatus = typeof error === 'object' && error !== null &&
+        'response' in error &&
+        typeof error.response === 'object' &&
+        error.response !== null &&
+        'status' in error.response &&
+        typeof error.response.status === 'number'
+        ? error.response.status
+        : undefined
+      const statusFromMessage = Number(message.match(/(?:Status:|Web error:)\s*(\d+)/)?.[1]) || undefined
+      const status = responseStatus ?? statusFromMessage
+      const metadataError: ResourceMetadataError = {
+        kind: status === 404 || status === 410
+          ? 'not-found'
+          : status === 401
+            ? 'unauthorized'
+            : status === 403
+              ? 'forbidden'
+              : status !== undefined && status >= 500
+                ? 'server'
+                : status === undefined
+                  ? 'network'
+                  : 'unknown',
+        message,
+        status
+      }
+      warn(`Unable to fetch metadata for ${subject.uri}; treating access as unknown`, error)
       resourceMetadata = {
         contentType: undefined,
         access: { canEdit: false, canManageAccess: false, isPublic: false },
         aclUri: undefined,
         eTag: undefined,
-        modified: undefined
+        modified: undefined,
+        error: metadataError
       }
     }
 
@@ -619,41 +906,55 @@ export function createResourceLogic(
 
     try {
       await typeIndexLogic.deleteTypeIndexRegistrationForResource(resourceNode, user)
-    } catch (_error) {
+    } catch (error) {
       // Keep resource deletion best-effort even if type-index cleanup fails.
+      warn(`Unable to delete type-index registration for ${resourceNode.uri}`, error)
     }
   }
 
+  // Permission checks are exposed through fetchMetadataWithDelete; callers must
+  // perform them before invoking this low-level deletion operation.
   async function recursiveDelete(resourceNode: NamedNode, options: ResourceDeleteOptions = {}) {
-    const resourceParent = resourceNode.dir()
+    const visited = new Set<string>()
 
-    if (isContainer(resourceNode)) {
-      const containerMembers = await containerLogic.getContainerMembers(resourceNode)
-      await Promise.all(containerMembers.map((url) => recursiveDelete(sym(url), options)))
-    }
+    const deleteResource = async (node: NamedNode): Promise<Response | undefined> => {
+      if (visited.has(node.value)) return undefined
+      visited.add(node.value)
 
-    let deleted
-    try {
-      deleted = await store.fetcher._fetch(resourceNode.value, { method: 'DELETE' })
-      assertSuccessfulHttpResponse(deleted, 'DELETE', { allowNotFound: true })
-    } catch (error) {
-      if (!isMissingError(error)) {
-        throw error
+      const resourceParent = node.dir()
+
+      if (isContainer(node)) {
+        const containerMembers = await containerLogic.getContainerMembers(node)
+        for (const url of containerMembers) {
+          await deleteResource(sym(url))
+        }
       }
+
+      let deleted
+      try {
+        deleted = await store.fetcher._fetch(node.value, { method: 'DELETE' })
+        assertSuccessfulHttpResponse(deleted, 'DELETE', { allowNotFound: true })
+      } catch (error) {
+        if (!isMissingError(error)) {
+          throw error
+        }
+      }
+
+      if (options.deleteTypeIndexes) {
+        await deleteTypeIndexesForResource(node, options.user)
+      }
+
+      if (resourceParent) {
+        store.removeMatches(resourceParent, ns.ldp('contains'), node)
+      }
+
+      store.removeDocument(node)
+      store.fetcher.unload(node.doc())
+      log(`Deleted resource: ${node.value}`)
+      return deleted
     }
 
-    if (options.deleteTypeIndexes) {
-      await deleteTypeIndexesForResource(resourceNode, options.user)
-    }
-
-    if (resourceParent) {
-      store.removeMatches(resourceParent, ns.ldp('contains'), resourceNode)
-    }
-
-    store.removeDocument(resourceNode)
-    store.fetcher.unload(resourceNode.doc())
-    log(`Deleted resource: ${resourceNode.value}`)
-    return deleted
+    return deleteResource(resourceNode)
   }
 
   async function deleteResourceAndTypeIndexIfExists(resourceNode: NamedNode, user?: NamedNode | null) {

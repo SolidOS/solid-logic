@@ -15,6 +15,7 @@ import { createContainerLogic } from '../util/containerLogic'
 import { createUtilityLogic } from '../util/utilityLogic'
 import type { AuthnLogic, SolidLogic } from '../types'
 import * as debug from '../util/debug'
+import { invalidateStoreGeneration } from './storeGeneration'
 /*
 ** It is important to distinquish `fetch`, a function provided by the browser
 ** and `Fetcher`, a helper object for the rdflib Store which turns it
@@ -32,8 +33,6 @@ export function createSolidLogic(specialFetch: { fetch: (url: any, requestInit: 
     // response out-of-date so editability answers "unknown" instead of the
     // previous identity's access. Decision points repair with
     // ensureDocumentAuthorization() (see flagAuthorizationOnTransitions.ts).
-    const unsubscribeAuthorization = flagAuthorizationOnSessionTransitions(store, session)
-
     const authn: AuthnLogic = new SolidAuthnLogic(session)
 
     // The subscription is released with the auth logic: both belong to this
@@ -55,6 +54,7 @@ export function createSolidLogic(specialFetch: { fetch: (url: any, requestInit: 
     const typeIndex = createTypeIndexLogic(store, authn, profile, utilityLogic)
     const directory = createDirectoryLogic(store, authn, typeIndex)
     const resource = createResourceLogic(store, acl, containerLogic, typeIndex, notification)
+    const unsubscribeAuthorization = flagAuthorizationOnSessionTransitions(store, session)
     debug.log('SolidAuthnLogic initialized')
 
     function load(doc: NamedNode | NamedNode[] | string) {
@@ -78,6 +78,7 @@ export function createSolidLogic(specialFetch: { fetch: (url: any, requestInit: 
     }
 
     function clearStore() {
+        invalidateStoreGeneration(store)
         store.statements.slice().forEach(store.remove.bind(store))
     }
 
