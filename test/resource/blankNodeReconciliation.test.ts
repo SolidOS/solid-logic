@@ -122,4 +122,29 @@ describe('reconcileBlankNodes', () => {
     expect(mappings.get(refreshedRoot.value)).toBe(previousRoot)
     expect(mappings.get(refreshedNext.value)).toBe(previousNext)
   })
+
+  it('rejects densely connected blank-node graphs within a bounded budget', () => {
+    const createDenseGraph = (prefix: string) => {
+      const nodes = Array.from({ length: 10 }, (_, index) =>
+        new BlankNode(`${prefix}-${index}`)
+      )
+      const statements = nodes.map(node =>
+        st(document, childPredicate, node, document)
+      )
+      nodes.forEach(node => {
+        nodes.forEach(other => {
+          if (node !== other) {
+            statements.push(st(node, nextPredicate, other, document))
+          }
+        })
+      })
+      return statements
+    }
+
+    expect(() => reconcileBlankNodes(
+      createDenseGraph('previous'),
+      createDenseGraph('refreshed'),
+      createDenseGraph('live')
+    )).toThrow('could not safely reconcile blank nodes')
+  })
 })

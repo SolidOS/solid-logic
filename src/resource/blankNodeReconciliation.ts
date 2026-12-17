@@ -34,6 +34,8 @@ const statementsByBlankNode = (statements: StatementType[]) => {
 
 const reconciliationError = () =>
   new Error('Resource refresh could not safely reconcile blank nodes')
+const MAX_SIGNATURE_WORK = 20000
+const MAX_SIGNATURE_LENGTH = 64000
 
 export function reconcileBlankNodes (
   previousStatements: StatementType[],
@@ -46,6 +48,11 @@ export function reconcileBlankNodes (
     Map<string, StatementType[]>,
     Map<string, string>
   >()
+  let signatureWork = 0
+  const chargeSignatureWork = () => {
+    signatureWork += 1
+    if (signatureWork > MAX_SIGNATURE_WORK) throw reconciliationError()
+  }
   const blankNodeSignature = (
     statementIndex: Map<string, StatementType[]>,
     target: BlankNode,
@@ -66,6 +73,7 @@ export function reconcileBlankNodes (
       ])
       const cachedSignature = signatureCache.get(cacheKey)
       if (cachedSignature !== undefined) return cachedSignature
+      chargeSignatureWork()
       if (depth > 20) {
         signatureCache.set(cacheKey, 'blank:depth-limit')
         return 'blank:depth-limit'
@@ -102,6 +110,7 @@ export function reconcileBlankNodes (
         ].join('|'))
         .sort()
         .join('||')
+      if (signature.length > MAX_SIGNATURE_LENGTH) throw reconciliationError()
       signatureCache.set(cacheKey, signature)
       return signature
     }
@@ -236,6 +245,7 @@ export function reconcileBlankNodes (
         }
       })
       return [...anchoredMatches.values()]
+        .filter(candidate => previousBlankNodes.has(candidate.value))
     }
 
     let anchoredMappingsAdded = true
