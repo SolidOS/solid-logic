@@ -107,9 +107,45 @@ describe('Notification logic', () => {
     })).resolves.toBeNull()
 
     expect(onError).toHaveBeenCalledOnce()
-    expect(onError).toHaveBeenCalledWith(new Error('discovery failed'))
-    expect(fetcher.webOperation).toHaveBeenCalledOnce()
+    expect(onError.mock.calls[0][0].message).toContain('HEAD failed (discovery failed)')
+    expect(onError.mock.calls[0][0].message).toContain('GET failed (discovery failed)')
+    expect(fetcher.webOperation).toHaveBeenCalledTimes(2)
     expect(onStateChange.mock.calls).toEqual([['error']])
+  })
+
+  it.each([
+    ['returns 405', async (fetcher: ReturnType<typeof createFetcher>) => {
+      fetcher.webOperation
+        .mockResolvedValueOnce(new Response(null, { status: 405 }))
+        .mockResolvedValueOnce(new Response(null, {
+          headers: { 'updates-via': 'https://pod.example/updates' }
+        }))
+    }],
+    ['throws', async (fetcher: ReturnType<typeof createFetcher>) => {
+      fetcher.webOperation
+        .mockRejectedValueOnce(new Error('HEAD is not supported'))
+        .mockResolvedValueOnce(new Response(null, {
+          headers: { 'updates-via': 'https://pod.example/updates' }
+        }))
+    }],
+    ['omits notification headers', async (fetcher: ReturnType<typeof createFetcher>) => {
+      fetcher.webOperation
+        .mockResolvedValueOnce(new Response(null))
+        .mockResolvedValueOnce(new Response(null, {
+          headers: { 'updates-via': 'https://pod.example/updates' }
+        }))
+    }]
+  ])('falls back to GET when HEAD %s', async (_caseName, configure) => {
+    const fetcher = createFetcher(null)
+    await configure(fetcher)
+
+    await expect(createLogic(fetcher).discoverNotificationChannels(topic)).resolves.toEqual([{
+      type: 'UpdatesViaWebSocket',
+      url: 'https://pod.example/updates',
+      source: 'header'
+    }])
+    expect(fetcher.webOperation).toHaveBeenNthCalledWith(1, 'HEAD', topic)
+    expect(fetcher.webOperation).toHaveBeenNthCalledWith(2, 'GET', topic)
   })
 
   it('reports setup failure when no supported fallback is available', async () => {
@@ -145,7 +181,7 @@ describe('Notification logic', () => {
 
   it('returns no subscription when no channel is advertised', async () => {
     const fetcher = createFetcher('<other>; rel="type"')
-    fetcher._fetch.mockResolvedValue(new Response('', {
+    fetcher._fetch.mockImplementation(async () => new Response('', {
       headers: { 'content-type': 'text/turtle' }
     }))
     const logic = createLogic(fetcher)
@@ -160,6 +196,23 @@ describe('Notification logic', () => {
       'https://pod.example/.well-known/solid',
       expect.objectContaining({ method: 'GET' })
     )
+  })
+
+  it('retains description errors when well-known discovery also fails', async () => {
+    const descriptionUrl = 'https://pod.example/description'
+    const fetcher = createFetcher(
+      `<${descriptionUrl}>; rel="http://www.w3.org/ns/solid/terms#storageDescription"`
+    )
+    fetcher._fetch.mockResolvedValue(new Response(null, {
+      status: 503,
+      statusText: 'Service Unavailable'
+    }))
+
+    await expect(createLogic(fetcher).discoverNotificationChannels(topic))
+      .rejects.toThrow(
+        'description failed (Notification description request failed: 503 Service Unavailable); ' +
+        'well-known discovery failed (Notification description request failed: 503 Service Unavailable)'
+      )
   })
 
   it('discovers channel types from an RDF service description', async () => {
@@ -213,6 +266,24 @@ describe('Notification logic', () => {
     expect(fetcher._fetch).toHaveBeenNthCalledWith(
       2,
       'https://pod.example/.well-known/solid',
+      expect.objectContaining({ method: 'GET' })
+    )
+  })
+
+  it('handles malformed links, escaped quotes, and case-insensitive registered relations', async () => {
+    const descriptionUrl = 'https://pod.example/description'
+    const fetcher = createFetcher(
+      'not-a-link, ' +
+      `<${descriptionUrl}>; rel="DESCRIBEDBY"; title="An escaped \\"quote\\""`
+    )
+    fetcher._fetch.mockImplementation(async () => new Response('', {
+      headers: { 'content-type': 'text/turtle' }
+    }))
+
+    await expect(createLogic(fetcher).discoverNotificationChannels(topic)).resolves.toEqual([])
+    expect(fetcher._fetch).toHaveBeenNthCalledWith(
+      1,
+      descriptionUrl,
       expect.objectContaining({ method: 'GET' })
     )
   })
@@ -279,6 +350,55 @@ describe('Notification logic', () => {
     )
   })
 
+  it.each([
+    {
+      name: 'a nested container description',
+      descriptionUrl: 'https://pod.example/storage/notes/description',
+      expected: [
+        'https://pod.example/.well-known/solid',
+        'https://pod.example/storage/notes/.well-known/solid',
+        'https://pod.example/storage/.well-known/solid'
+      ]
+    },
+    {
+      name: 'a resource description',
+      descriptionUrl: 'https://pod.example/storage/notes/item.ttl.meta',
+      expected: [
+        'https://pod.example/.well-known/solid',
+        'https://pod.example/storage/notes/.well-known/solid',
+        'https://pod.example/storage/.well-known/solid'
+      ]
+    },
+    {
+      name: 'a trailing-slash storage description',
+      descriptionUrl: 'https://pod.example/storage/notes/',
+      expected: [
+        'https://pod.example/.well-known/solid',
+        'https://pod.example/storage/notes/.well-known/solid',
+        'https://pod.example/storage/.well-known/solid'
+      ]
+    },
+    {
+      name: 'the root well-known description',
+      descriptionUrl: 'https://pod.example/.well-known/solid',
+      expected: ['https://pod.example/.well-known/solid']
+    }
+  ])('walks well-known locations for $name', async ({ descriptionUrl, expected }) => {
+    const fetcher = createFetcher(
+      `<${descriptionUrl}>; rel="http://www.w3.org/ns/solid/terms#storageDescription"`
+    )
+    fetcher._fetch.mockImplementation(async () => new Response('', {
+      headers: { 'content-type': 'text/turtle' }
+    }))
+
+    await createLogic(fetcher).discoverNotificationChannels(topic)
+
+    expect(fetcher._fetch.mock.calls.map(([url]) => url)).toEqual([
+      descriptionUrl,
+      ...expected
+    ])
+  })
+
   it('keeps direct channels when the storage description is unavailable', async () => {
     const descriptionUrl = 'https://pod.example/description'
     const fetcher = createFetcher(
@@ -339,10 +459,45 @@ describe('Notification logic', () => {
       expect(sockets[0].url).toBe('wss://pod.example/.notifications/WebSocketChannel2023/abc')
       sockets[0].onopen?.()
       sockets[0].onmessage?.({ data: 'notification' })
-      expect(onChange).toHaveBeenCalledOnce()
+      expect(onChange).toHaveBeenCalledWith('notification')
       subscription?.close()
     } finally {
       globalThis.WebSocket = originalWebSocket
+    }
+  })
+
+  it('connects directly to an existing WebSocket channel in a description', async () => {
+    const sockets = mockWebSockets()
+    try {
+      const descriptionUrl = 'https://pod.example/.well-known/solid'
+      const subscriptionUrl = 'https://pod.example/subscription'
+      const channelUrl = 'https://pod.example/channel/123'
+      const receiveFrom = 'wss://pod.example/receive/123'
+      const fetcher = createFetcher(
+        `<${descriptionUrl}>; rel="http://www.w3.org/ns/solid/terms#storageDescription"`
+      )
+      const description = `
+        @prefix notify: <http://www.w3.org/ns/solid/notifications#> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+        <${subscriptionUrl}> notify:channelType notify:WebSocketChannel2023 .
+        <${channelUrl}> rdf:type notify:WebSocketChannel2023 ;
+          notify:receiveFrom <${receiveFrom}> .
+      `
+      fetcher._fetch.mockImplementation(async () => new Response(description, {
+        headers: { 'content-type': 'text/turtle' }
+      }))
+
+      const logic = createLogic(fetcher)
+      const notification = await logic.subscribeToUpdates(topic, {
+        onChange: vi.fn(),
+        onError: vi.fn()
+      })
+
+      expect(fetcher._fetch.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false)
+      expect(sockets[0].url).toBe(receiveFrom)
+      notification?.close()
+    } finally {
+      vi.unstubAllGlobals()
     }
   })
 
@@ -673,10 +828,60 @@ describe('Notification logic', () => {
       sockets[0].onopen?.()
       expect(sockets[0].sent).toEqual([`sub ${topic}`])
       sockets[0].onmessage?.({ data: `pub ${topic}` })
-      expect(onChange).toHaveBeenCalledOnce()
+      expect(onChange).toHaveBeenCalledWith(`pub ${topic}`)
       subscription?.close()
     } finally {
       globalThis.WebSocket = originalWebSocket
+    }
+  })
+
+  it('ignores events from an Updates-Via socket replaced by a reconnect', async () => {
+    vi.useFakeTimers()
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0)
+    const originalWebSocket = globalThis.WebSocket
+    const sockets: FakeWebSocket[] = []
+    class FakeWebSocket {
+      onopen: (() => void) | null = null
+      onmessage: ((event: { data: string }) => void) | null = null
+      onerror: (() => void) | null = null
+      onclose: (() => void) | null = null
+      constructor(readonly url: string) { sockets.push(this) }
+      send(_message: string) {}
+      close() {}
+    }
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
+    try {
+      const fetcher = createFetcher(null)
+      fetcher.webOperation.mockResolvedValue(new Response(null, {
+        headers: { 'updates-via': 'https://pod.example/updates' }
+      }))
+      const onChange = vi.fn()
+      const onError = vi.fn()
+      const subscription = await createLogic(fetcher).subscribeToUpdates(topic, {
+        onChange,
+        onError
+      })
+
+      sockets[0].onclose?.()
+      await vi.advanceTimersByTimeAsync(750)
+      expect(sockets).toHaveLength(2)
+
+      sockets[0].onopen?.()
+      sockets[0].onmessage?.({ data: `pub ${topic}` })
+      sockets[0].onerror?.()
+      sockets[0].onclose?.()
+      expect(onChange).not.toHaveBeenCalled()
+      expect(onError).not.toHaveBeenCalled()
+
+      sockets[1].onopen?.()
+      sockets[1].onmessage?.({ data: `pub ${topic}` })
+      expect(onChange).toHaveBeenCalledOnce()
+
+      subscription?.close()
+    } finally {
+      globalThis.WebSocket = originalWebSocket
+      random.mockRestore()
+      vi.useRealTimers()
     }
   })
 

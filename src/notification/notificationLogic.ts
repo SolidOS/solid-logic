@@ -10,6 +10,7 @@ const NOTIFICATION_NAMESPACE = 'http://www.w3.org/ns/solid/notifications#'
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type'
 const NOTIFICATION_SUBSCRIPTION = `${NOTIFICATION_NAMESPACE}subscription`
 const NOTIFICATION_CHANNEL_TYPE = `${NOTIFICATION_NAMESPACE}channelType`
+const NOTIFICATION_RECEIVE_FROM = `${NOTIFICATION_NAMESPACE}receiveFrom`
 const WELL_KNOWN_SOLID = '/.well-known/solid'
 const MAX_RETRY_DELAY = 30000
 
@@ -29,7 +30,9 @@ export type NotificationSubscription = {
 }
 
 export type NotificationHandlers = {
-  onChange: () => void
+  /** Called for each notification; transport errors are recoverable while reconnecting when possible. */
+  onChange: (notification?: unknown) => void
+  /** Called for recoverable transport errors and terminal setup/discovery failures. */
   onError: (error: Error) => void
   onStateChange?: (state: NotificationState) => void
 }
@@ -37,6 +40,7 @@ export type NotificationHandlers = {
 export type NotificationChannel = {
   type: string
   url: string
+  receiveFrom?: string
   source: 'resource-link' | 'header' | 'description'
 }
 
@@ -112,7 +116,11 @@ function findLinks(linkHeader: string | null, topic: string): Link[] {
 
 function findLink(linkHeader: string | null, topic: string, relation: string): string | null {
   return findLinks(linkHeader, topic)
-    .find(link => link.relations.includes(relation))
+    .find(link => link.relations.some(candidate =>
+      relation.includes(':')
+        ? candidate === relation
+        : candidate.toLowerCase() === relation.toLowerCase()
+    ))
     ?.url || null
 }
 
@@ -145,6 +153,7 @@ async function readDescriptionChannels(
   const channelTypes = new Map<string, string>()
   const subscriptionPredicate = sym(NOTIFICATION_SUBSCRIPTION)
   const channelTypePredicate = sym(NOTIFICATION_CHANNEL_TYPE)
+  const receiveFromPredicate = sym(NOTIFICATION_RECEIVE_FROM)
 
   description.each(null, subscriptionPredicate, undefined, null).forEach(subscription => {
     const channelType = description.any(sym(subscription.value), channelTypePredicate, undefined, null)
@@ -162,9 +171,11 @@ async function readDescriptionChannels(
   }
 
   channelTypes.forEach((type, url) => {
+    const receiveFrom = description.any(sym(url), receiveFromPredicate, undefined, null)?.value
     channels.push({
       type: channelTypeName(type),
       url,
+      ...(receiveFrom ? { receiveFrom } : {}),
       source: 'description'
     })
   })
@@ -189,16 +200,57 @@ async function fetchDescriptionChannels(
   return readDescriptionChannels(await response.text(), descriptionUrl, contentType)
 }
 
+function hasNotificationMetadata (response: Response): boolean {
+  return Boolean(response.headers.get('link') || response.headers.get(UPDATES_VIA_HEADER))
+}
+
+async function fetchTopicMetadata (
+  fetcher: Pick<Fetcher, 'webOperation'>,
+  topic: string
+): Promise<Response> {
+  let headFailure: unknown
+  try {
+    const headResponse = await fetcher.webOperation('HEAD', topic)
+    if (headResponse.ok && hasNotificationMetadata(headResponse)) return headResponse
+    headFailure = new Error(
+      `Notification metadata HEAD request failed: ${headResponse.status} ${headResponse.statusText || ''}`.trim()
+    )
+  } catch (error) {
+    headFailure = error
+  }
+
+  try {
+    const getResponse = await fetcher.webOperation('GET', topic)
+    if (getResponse.ok) return getResponse
+    throw new Error(
+      `Notification metadata GET request failed: ${getResponse.status} ${getResponse.statusText || ''}`.trim()
+    )
+  } catch (error) {
+    if (headFailure instanceof Error) {
+      throw new Error(
+        `Unable to discover notification metadata: HEAD failed (${headFailure.message}); GET failed (${error instanceof Error ? error.message : String(error)})`
+      )
+    }
+    throw error
+  }
+}
+
 function wellKnownUrls(topic: string, descriptionUrl?: string): string[] {
   const topicUrl = new URL(topic)
   const urls = [new URL(WELL_KNOWN_SOLID, topicUrl.origin).toString()]
   if (!descriptionUrl) return urls
 
   const description = new URL(descriptionUrl)
-  let directory = description.pathname.slice(0, description.pathname.lastIndexOf('/') + 1)
-  while (directory && directory !== '/') {
-    urls.push(new URL(`${directory}.well-known/solid`, description.origin).toString())
-    directory = directory.slice(0, directory.lastIndexOf('/', directory.length - 2) + 1)
+  let directory = description.pathname.endsWith('/')
+    ? description.pathname
+    : description.pathname.slice(0, description.pathname.lastIndexOf('/') + 1)
+  while (directory !== '/') {
+    if (!directory.endsWith('/.well-known/')) {
+      urls.push(new URL(`${directory}.well-known/solid`, description.origin).toString())
+    }
+    const withoutTrailingSlash = directory.slice(0, -1)
+    const parentSlash = withoutTrailingSlash.lastIndexOf('/')
+    directory = parentSlash >= 0 ? withoutTrailingSlash.slice(0, parentSlash + 1) : '/'
   }
   return [...new Set(urls)]
 }
@@ -207,7 +259,7 @@ async function discoverNotificationChannels(
   fetcher: Pick<Fetcher, 'webOperation' | '_fetch'>,
   topic: string
 ): Promise<NotificationChannel[]> {
-  const metadata = await fetcher.webOperation('HEAD', topic)
+  const metadata = await fetchTopicMetadata(fetcher, topic)
   const linkHeader = metadata.headers.get('link')
   const channels: NotificationChannel[] = []
   const updatesVia = metadata.headers.get(UPDATES_VIA_HEADER)
@@ -233,12 +285,14 @@ async function discoverNotificationChannels(
     undefined
 
   let tryWellKnown = !descriptionUrl && channels.length === 0
+  let descriptionFailure: unknown
   if (descriptionUrl) {
     try {
       const descriptionChannels = await fetchDescriptionChannels(fetcher, descriptionUrl)
       channels.push(...descriptionChannels)
       tryWellKnown = descriptionChannels.length === 0
-    } catch {
+    } catch (error) {
+      descriptionFailure = error
       tryWellKnown = true
     }
   }
@@ -254,6 +308,17 @@ async function discoverNotificationChannels(
       }
     }
     if (channels.length === 0 && lastError) {
+      if (descriptionFailure) {
+        const descriptionMessage = descriptionFailure instanceof Error
+          ? descriptionFailure.message
+          : String(descriptionFailure)
+        const wellKnownMessage = lastError instanceof Error
+          ? lastError.message
+          : String(lastError)
+        throw new Error(
+          `Unable to discover notification channels: description failed (${descriptionMessage}); well-known discovery failed (${wellKnownMessage})`
+        )
+      }
       throw lastError
     }
   }
@@ -273,7 +338,9 @@ async function subscribeToWebSocketUpdates(
   channels: NotificationChannel[],
   handlers: NotificationHandlers
 ): Promise<NotificationSubscription | null> {
-  const channel = channels.find(candidate => candidate.type === 'WebSocketChannel2023')
+  const channel = channels.find(candidate =>
+    candidate.type === 'WebSocketChannel2023' && candidate.receiveFrom
+  ) || channels.find(candidate => candidate.type === 'WebSocketChannel2023')
   if (!channel || typeof WebSocket === 'undefined') return null
 
   const requestSubscription = async (): Promise<WebSocketSubscriptionResponse & { receiveFrom: string }> => {
@@ -307,9 +374,14 @@ async function subscribeToWebSocketUpdates(
     return { ...subscription, receiveFrom }
   }
 
-  const subscription = await requestSubscription()
-  let receiveFrom = subscription.receiveFrom
-  let expiresAt = subscriptionExpiry(subscription.endAt)
+  const subscription = channel.receiveFrom
+    ? undefined
+    : await requestSubscription()
+  let receiveFrom = channel.receiveFrom || subscription?.receiveFrom
+  if (!receiveFrom) {
+    throw new Error('WebSocket notification channel did not provide receiveFrom')
+  }
+  let expiresAt = subscriptionExpiry(subscription?.endAt)
 
   let closed = false
   let retryTimer: ReturnType<typeof setTimeout> | undefined
@@ -359,7 +431,7 @@ async function subscribeToWebSocketUpdates(
 
   const reconnect = async () => {
     if (closed || renewing) return
-    if (renewalRequired || (expiresAt !== undefined && expiresAt <= Date.now())) {
+    if (!channel.receiveFrom && (renewalRequired || (expiresAt !== undefined && expiresAt <= Date.now()))) {
       renewing = true
       renewalRequired = true
       if (renewalTimer !== undefined) clearTimeout(renewalTimer)
@@ -400,7 +472,11 @@ async function subscribeToWebSocketUpdates(
     if (closed) return
     let socketErrorReported = false
     try {
-      const currentSocket = new WebSocket(receiveFrom)
+      const currentReceiveFrom = receiveFrom
+      if (!currentReceiveFrom) {
+        throw new Error('WebSocket notification channel did not provide receiveFrom')
+      }
+      const currentSocket = new WebSocket(currentReceiveFrom)
       socket = currentSocket
       currentSocket.onopen = () => {
         if (closed || socket !== currentSocket) return
@@ -410,7 +486,7 @@ async function subscribeToWebSocketUpdates(
       }
       currentSocket.onmessage = event => {
         if (!closed && socket === currentSocket && typeof event.data === 'string') {
-          handlers.onChange()
+          handlers.onChange(event.data)
         }
       }
       currentSocket.onerror = () => {
@@ -437,9 +513,17 @@ async function subscribeToWebSocketUpdates(
   return {
     close: () => {
       closed = true
-      if (retryTimer !== undefined) clearTimeout(retryTimer)
-      if (renewalTimer !== undefined) clearTimeout(renewalTimer)
-      socket?.close()
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer)
+        retryTimer = undefined
+      }
+      if (renewalTimer !== undefined) {
+        clearTimeout(renewalTimer)
+        renewalTimer = undefined
+      }
+      const currentSocket = socket
+      socket = undefined
+      currentSocket?.close()
     }
   }
 }
@@ -484,29 +568,35 @@ async function subscribeToUpdatesVia(
     handlers.onStateChange?.(hasConnected ? 'reconnecting' : 'connecting')
     let socketErrorReported = false
     try {
-      socket = new WebSocket(webSocketUrl(channel.url))
-      socket.onopen = () => {
-        if (closed) return
-        socket?.send(`sub ${topic}`)
+      const currentSocket = new WebSocket(webSocketUrl(channel.url))
+      socket = currentSocket
+
+      currentSocket.onopen = () => {
+        if (closed || socket !== currentSocket) return
+        currentSocket.send(`sub ${topic}`)
         handlers.onStateChange?.('connected')
         hasConnected = true
         retryDelay = 1500
       }
-      socket.onmessage = event => {
-        if (closed || typeof event.data !== 'string') return
+
+      currentSocket.onmessage = event => {
+        if (closed || socket !== currentSocket || typeof event.data !== 'string') return
         if (event.data === 'ping' || event.data.startsWith('ping ')) {
-          socket?.send(`pong ${event.data.slice(5)}`)
+          currentSocket.send(`pong ${event.data.slice(5)}`)
         } else if (event.data.startsWith('pub ')) {
-          handlers.onChange()
+          handlers.onChange(event.data)
         }
       }
-      socket.onerror = () => {
-        if (closed || socketErrorReported) return
+
+      currentSocket.onerror = () => {
+        if (closed || socket !== currentSocket || socketErrorReported) return
         socketErrorReported = true
         reportError(new Error('Updates-Via WebSocket failed'), false)
       }
-      socket.onclose = () => {
-        if (closed) return
+
+      currentSocket.onclose = () => {
+        if (closed || socket !== currentSocket) return
+        socket = undefined
         handlers.onStateChange?.('disconnected')
         scheduleReconnect()
       }
@@ -522,8 +612,13 @@ async function subscribeToUpdatesVia(
   return {
     close: () => {
       closed = true
-      if (retryTimer) clearTimeout(retryTimer)
-      socket?.close()
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer)
+        retryTimer = undefined
+      }
+      const currentSocket = socket
+      socket = undefined
+      currentSocket?.close()
     }
   }
 }

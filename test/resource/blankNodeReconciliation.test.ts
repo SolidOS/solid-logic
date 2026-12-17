@@ -1,0 +1,83 @@
+import { describe, expect, it } from 'vitest'
+import { BlankNode, literal, st, sym } from 'rdflib'
+import { reconcileBlankNodes } from '../../src/resource/blankNodeReconciliation'
+
+const document = sym('https://example.com/doc.ttl')
+const childPredicate = sym('https://example.com/child')
+const namePredicate = sym('https://example.com/name')
+const nextPredicate = sym('https://example.com/next')
+
+describe('reconcileBlankNodes', () => {
+  it('maps a blank node when its literal value changes', () => {
+    const previousChild = new BlankNode()
+    const refreshedChild = new BlankNode()
+    const previous = [
+      st(document, childPredicate, previousChild, document),
+      st(previousChild, namePredicate, literal('old'), document)
+    ]
+    const refreshed = [
+      st(document, childPredicate, refreshedChild, document),
+      st(refreshedChild, namePredicate, literal('new'), document)
+    ]
+
+    expect(reconcileBlankNodes(previous, refreshed, previous).get(refreshedChild.value))
+      .toBe(previousChild)
+  })
+
+  it('rejects ambiguous shape matches instead of guessing', () => {
+    const firstPreviousChild = new BlankNode()
+    const secondPreviousChild = new BlankNode()
+    const refreshedChild = new BlankNode()
+    const previous = [
+      st(document, childPredicate, firstPreviousChild, document),
+      st(document, childPredicate, secondPreviousChild, document),
+      st(firstPreviousChild, namePredicate, literal('same'), document),
+      st(secondPreviousChild, namePredicate, literal('same'), document)
+    ]
+    const refreshed = [
+      st(document, childPredicate, refreshedChild, document),
+      st(refreshedChild, namePredicate, literal('changed'), document)
+    ]
+
+    expect(() => reconcileBlankNodes(previous, refreshed, previous))
+      .toThrow('could not safely reconcile blank nodes')
+  })
+
+  it('documents the heuristic for a structurally identical replacement', () => {
+    const previousChild = new BlankNode()
+    const refreshedChild = new BlankNode()
+    const previous = [
+      st(document, childPredicate, previousChild, document),
+      st(previousChild, namePredicate, literal('same'), document)
+    ]
+    const refreshed = [
+      st(document, childPredicate, refreshedChild, document),
+      st(refreshedChild, namePredicate, literal('same'), document)
+    ]
+
+    expect(reconcileBlankNodes(previous, refreshed, previous).get(refreshedChild.value))
+      .toBe(previousChild)
+  })
+
+  it('handles circular blank-node relationships', () => {
+    const previousRoot = new BlankNode()
+    const previousNext = new BlankNode()
+    const refreshedRoot = new BlankNode()
+    const refreshedNext = new BlankNode()
+    const previous = [
+      st(document, childPredicate, previousRoot, document),
+      st(previousRoot, nextPredicate, previousNext, document),
+      st(previousNext, nextPredicate, previousRoot, document)
+    ]
+    const refreshed = [
+      st(document, childPredicate, refreshedRoot, document),
+      st(refreshedRoot, nextPredicate, refreshedNext, document),
+      st(refreshedNext, nextPredicate, refreshedRoot, document)
+    ]
+
+    const mappings = reconcileBlankNodes(previous, refreshed, previous)
+
+    expect(mappings.get(refreshedRoot.value)).toBe(previousRoot)
+    expect(mappings.get(refreshedNext.value)).toBe(previousNext)
+  })
+})

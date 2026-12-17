@@ -15,7 +15,7 @@ function parseWacAllowHeader (headerValue: string | null | undefined) {
 }
 
 export function readWacAccessInfo (wacAllow: string | null | undefined) {
-  if (!wacAllow) {
+  if (wacAllow === null || wacAllow === undefined) {
     return { canEdit: false, canManageAccess: false, isPublic: false, isPublicKnown: false }
   }
 
