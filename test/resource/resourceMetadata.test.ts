@@ -28,5 +28,11 @@ describe('readWacAccessInfo', () => {
       isPublic: false,
       isPublicKnown: true
     })
+    expect(readWacAccessInfo('')).toEqual({
+      canEdit: false,
+      canManageAccess: false,
+      isPublic: false,
+      isPublicKnown: true
+    })
   })
 })
