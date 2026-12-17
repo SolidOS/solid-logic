@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { BlankNode, Fetcher, graph, literal, sym, type Literal } from 'rdflib'
+import { BlankNode, Fetcher, graph, literal, st, sym, type Literal } from 'rdflib'
 import { createResourceLogic } from '../../src/resource/resourceLogic'
 import { invalidateStoreGeneration } from '../../src/logic/storeGeneration'
 import type { AclLogic, TypeIndexLogic } from '../../src/types'
@@ -969,6 +969,48 @@ describe('createResourceLogic', () => {
     expect(firstChanges.removed.map(statement => statement.object.value)).toEqual(['original'])
     expect(secondChanges).toEqual(firstChanges)
     expect(firstChanges.added.map(statement => statement.object.value)).not.toContain('temporary')
+  })
+
+  it('preserves local additions and deletions across overlapping refreshes', async () => {
+    const store = graph()
+    const document = sym('https://example.com/doc.ttl')
+    const predicate = sym('https://example.com/value')
+    const original = st(document, predicate, literal('original'), document)
+    store.add(original.subject, original.predicate, original.object, original.graph)
+    const fetch = vi.fn<Fetcher['_fetch']>()
+    let finishFirst!: (response: Response) => void
+    fetch.mockReturnValueOnce(new Promise(resolve => {
+      finishFirst = resolve
+    }))
+    new Fetcher(store, { fetch })
+    const resourceLogic = createResourceLogic(store, {} as AclLogic, {}, {} as TypeIndexLogic)
+
+    const first = resourceLogic.refreshResource(document.uri)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
+    const localAddition = st(document, predicate, literal('local addition'), document)
+    store.add(localAddition.subject, localAddition.predicate, localAddition.object, localAddition.graph)
+    store.removeStatement(original)
+    const second = resourceLogic.refreshResource(document.uri)
+    finishFirst(new Response(
+      `<${document.uri}> <${predicate.uri}> "temporary" .`,
+      { headers: { 'content-type': 'text/turtle' } }
+    ))
+    fetch.mockResolvedValueOnce(new Response(
+      `<${document.uri}> <${predicate.uri}> "final" .`,
+      { headers: { 'content-type': 'text/turtle' } }
+    ))
+
+    const [firstChanges, secondChanges] = await Promise.all([first, second])
+
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(store.holds(localAddition.subject, localAddition.predicate, localAddition.object, localAddition.graph)).toBe(true)
+    expect(store.holds(original.subject, original.predicate, original.object, original.graph)).toBe(false)
+    expect(firstChanges).toEqual(secondChanges)
+    expect(firstChanges.added.map(statement => statement.object.value)).toEqual([
+      'local addition',
+      'final'
+    ])
+    expect(firstChanges.removed.map(statement => statement.object.value)).toEqual(['original'])
   })
 
   it('rolls back RDF changes when applying the refresh diff fails', async () => {

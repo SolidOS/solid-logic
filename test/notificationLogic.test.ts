@@ -481,7 +481,8 @@ describe('Notification logic', () => {
         @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
         <${subscriptionUrl}> notify:channelType notify:WebSocketChannel2023 .
         <${channelUrl}> rdf:type notify:WebSocketChannel2023 ;
-          notify:receiveFrom <${receiveFrom}> .
+          notify:receiveFrom <${receiveFrom}> ;
+          notify:topic <${topic}> .
       `
       fetcher._fetch.mockImplementation(async () => new Response(description, {
         headers: { 'content-type': 'text/turtle' }
@@ -495,6 +496,54 @@ describe('Notification logic', () => {
 
       expect(fetcher._fetch.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false)
       expect(sockets[0].url).toBe(receiveFrom)
+      notification?.close()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('does not reuse an existing channel for a different topic', async () => {
+    const sockets = mockWebSockets()
+    try {
+      const descriptionUrl = 'https://pod.example/.well-known/solid'
+      const channelUrl = 'https://pod.example/channel/123'
+      const existingTopic = 'https://pod.example/doc-a'
+      const requestedTopic = 'https://pod.example/doc-b'
+      const existingReceiveFrom = 'wss://pod.example/receive/doc-a'
+      const requestedReceiveFrom = 'wss://pod.example/receive/doc-b'
+      const fetcher = createFetcher(
+        `<${descriptionUrl}>; rel="http://www.w3.org/ns/solid/terms#storageDescription"`
+      )
+      const description = `
+        @prefix notify: <http://www.w3.org/ns/solid/notifications#> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+        <${channelUrl}> rdf:type notify:WebSocketChannel2023 ;
+          notify:receiveFrom <${existingReceiveFrom}> ;
+          notify:topic <${existingTopic}> .
+      `
+      fetcher._fetch
+        .mockResolvedValueOnce(new Response(description, {
+          headers: { 'content-type': 'text/turtle' }
+        }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({
+          receiveFrom: requestedReceiveFrom
+        }), { headers: { 'content-type': 'application/ld+json' } }))
+
+      const logic = createLogic(fetcher)
+      const notification = await logic.subscribeToUpdates(requestedTopic, {
+        onChange: vi.fn(),
+        onError: vi.fn()
+      })
+
+      expect(fetcher._fetch).toHaveBeenCalledWith(
+        channelUrl,
+        expect.objectContaining({
+          method: 'POST',
+          body: expect.stringContaining(`"@id":"${requestedTopic}"`)
+        })
+      )
+      expect(sockets[0].url).toBe(requestedReceiveFrom)
+      expect(sockets[0].url).not.toBe(existingReceiveFrom)
       notification?.close()
     } finally {
       vi.unstubAllGlobals()

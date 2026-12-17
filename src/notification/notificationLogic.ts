@@ -41,6 +41,7 @@ export type NotificationChannel = {
   type: string
   url: string
   receiveFrom?: string
+  topic?: string
   source: 'resource-link' | 'header' | 'description'
 }
 
@@ -154,6 +155,7 @@ async function readDescriptionChannels(
   const subscriptionPredicate = sym(NOTIFICATION_SUBSCRIPTION)
   const channelTypePredicate = sym(NOTIFICATION_CHANNEL_TYPE)
   const receiveFromPredicate = sym(NOTIFICATION_RECEIVE_FROM)
+  const topicPredicate = sym(`${NOTIFICATION_NAMESPACE}topic`)
 
   description.each(null, subscriptionPredicate, undefined, null).forEach(subscription => {
     const channelType = description.any(sym(subscription.value), channelTypePredicate, undefined, null)
@@ -172,10 +174,12 @@ async function readDescriptionChannels(
 
   channelTypes.forEach((type, url) => {
     const receiveFrom = description.any(sym(url), receiveFromPredicate, undefined, null)?.value
+    const topic = description.any(sym(url), topicPredicate, undefined, null)?.value
     channels.push({
       type: channelTypeName(type),
       url,
       ...(receiveFrom ? { receiveFrom } : {}),
+      ...(topic ? { topic } : {}),
       source: 'description'
     })
   })
@@ -345,7 +349,11 @@ async function subscribeToWebSocketUpdates(
   handlers: NotificationHandlers
 ): Promise<NotificationSubscription | null> {
   const channel = channels.find(candidate =>
-    candidate.type === 'WebSocketChannel2023' && candidate.receiveFrom
+    candidate.type === 'WebSocketChannel2023' &&
+    candidate.receiveFrom &&
+    candidate.topic === topic
+  ) || channels.find(candidate =>
+    candidate.type === 'WebSocketChannel2023' && !candidate.receiveFrom
   ) || channels.find(candidate => candidate.type === 'WebSocketChannel2023')
   if (!channel || typeof WebSocket === 'undefined') return null
 
@@ -380,10 +388,11 @@ async function subscribeToWebSocketUpdates(
     return { ...subscription, receiveFrom }
   }
 
-  const subscription = channel.receiveFrom
+  const reusableChannel = channel.receiveFrom !== undefined && channel.topic === topic
+  const subscription = reusableChannel
     ? undefined
     : await requestSubscription()
-  let receiveFrom = channel.receiveFrom || subscription?.receiveFrom
+  let receiveFrom = reusableChannel ? channel.receiveFrom : subscription?.receiveFrom
   if (!receiveFrom) {
     throw new Error('WebSocket notification channel did not provide receiveFrom')
   }
