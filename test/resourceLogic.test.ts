@@ -178,6 +178,27 @@ describe('resourceLogic', () => {
     )
   })
 
+  it('preserves a recognized extension when its MIME type is asymmetric', async () => {
+    const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic)
+    const file = new File(['audio'], 'recording.mp3', { type: 'audio/mpeg' })
+
+    const [result] = await resourceLogic.uploadFiles(
+      [file],
+      'https://example.com/audio/'
+    )
+
+    expect(result).toEqual({
+      success: true,
+      file,
+      uploadedUri: 'https://example.com/audio/recording.mp3'
+    })
+    expect(store.fetcher.webOperation).toHaveBeenCalledWith(
+      'PUT',
+      'https://example.com/audio/recording.mp3',
+      expect.objectContaining({ contentType: 'audio/mpeg' })
+    )
+  })
+
   it('returns structured per-file failures without preventing other uploads', async () => {
     const resourceLogic = createResourceLogic(store, aclLogic, containerLogic, typeIndexLogic)
     const quotaFile = new File(['large'], 'quota.txt', { type: 'text/plain' })
