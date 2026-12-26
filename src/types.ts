@@ -3,6 +3,7 @@ import type { ACLContext, AccessMode, AccessSubject, Authorization, PatchPlan } 
 import { LiveStore, NamedNode, Statement } from 'rdflib'
 import type { AccessControlSubject } from './acl/accessControlSubjects'
 import type { AccessRole, ContainerAccessScope, PublicAccessRole } from './acl/aclLogic'
+import type { NotificationLogic, NotificationState } from './notification/notificationLogic'
 
 export type AppDetails = {
     noun: string
@@ -153,12 +154,20 @@ export type ResourceAccessWithDelete = ResourceAccess & {
     canDelete: boolean
 }
 
+export type ResourceMetadataError = {
+    kind: 'not-found' | 'unauthorized' | 'forbidden' | 'server' | 'network' | 'unknown'
+    message: string
+    status?: number
+}
+
 export type ResourceMetadata = {
     contentType: string | undefined
     access: ResourceAccess
     aclUri: string | undefined
     eTag: string | undefined
     modified: string | undefined
+    /** Diagnostic information when a metadata request failed and fallback was used. */
+    error?: ResourceMetadataError
 }
 
 export type ResourceMetadataWithDelete = ResourceMetadata & {
@@ -185,7 +194,35 @@ export type ResourceContent = {
     metadata: ResourceMetadata
 }
 
+export type ResourceRefreshChanges = {
+    added: Statement[]
+    removed: Statement[]
+    /** The remote resource returned 404 or 410; local statements may still remain. */
+    deleted: boolean
+}
+
+export interface ResourceSubscription {
+    close: () => void
+}
+
+export interface ResourceSubscriptionHandlers {
+    signal?: AbortSignal
+    onRefresh?: (changes: ResourceRefreshChanges) => void
+    onError?: (error: Error) => void
+    onStateChange?: (state: NotificationState) => void
+}
+
 export interface ResourceLogic {
+    /**
+     * Forces a reload; failed loads retain the document's previous RDF content.
+     * A deleted result means the remote resource returned 404 or 410, not that the
+     * local graph is necessarily empty.
+     */
+    refreshResource: (uri: string) => Promise<ResourceRefreshChanges>,
+    subscribeToResource: (
+        uri: string,
+        handlers?: ResourceSubscriptionHandlers
+    ) => Promise<ResourceSubscription | null>,
     uploadFiles: (
         files: File[],
         destination: string
@@ -259,6 +296,7 @@ export interface SolidLogic {
     resource: ResourceLogic,
     profile: ProfileLogic,
     inbox: InboxLogic,
+    notification: NotificationLogic,
     typeIndex: TypeIndexLogic,
     chat: ChatLogic,
     directory: DirectoryLogic,
